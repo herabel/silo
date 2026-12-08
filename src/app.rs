@@ -232,23 +232,23 @@ impl SiloApp {
 
         // Widget colors & refined borders
         visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(17, 21, 30);
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(28, 35, 48));
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(28, 35, 48));
         visuals.widgets.noninteractive.rounding = Rounding::same(7.0);
 
         visuals.widgets.inactive.bg_fill = Color32::from_rgb(19, 23, 33);
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(32, 40, 56));
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(32, 40, 56));
         visuals.widgets.inactive.rounding = Rounding::same(7.0);
 
         visuals.widgets.hovered.bg_fill = Color32::from_rgb(27, 34, 49);
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(52, 65, 92));
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(52, 65, 92));
         visuals.widgets.hovered.rounding = Rounding::same(7.0);
 
         visuals.widgets.active.bg_fill = Color32::from_rgb(36, 46, 68);
-        visuals.widgets.active.bg_stroke = Stroke::new(1.0, Color32::from_rgb(75, 96, 140));
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(75, 96, 140));
         visuals.widgets.active.rounding = Rounding::same(7.0);
 
         visuals.selection.bg_fill = Color32::from_rgb(35, 60, 110);
-        visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(96, 165, 250));
+        visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(96, 165, 250));
 
         cc.egui_ctx.set_visuals(visuals);
 
@@ -1701,7 +1701,7 @@ impl eframe::App for SiloApp {
             .frame(
                 Frame::none()
                     .fill(Color32::from_rgb(10, 12, 17))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(22, 27, 38)))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(22, 27, 38)))
                     .inner_margin(Margin::symmetric(14.0, 7.0)),
             )
             .show(ctx, |ui| {
@@ -1731,7 +1731,7 @@ impl eframe::App for SiloApp {
                                 Color32::from_rgb(17, 21, 30)
                             })
                             .stroke(Stroke::new(
-                                1.0,
+                                1.0_f32,
                                 if self.show_process_panel {
                                     Color32::from_rgb(59, 130, 246)
                                 } else {
@@ -1803,7 +1803,7 @@ impl eframe::App for SiloApp {
                                         .size(11.5),
                                 )
                                 .fill(Color32::from_rgb(17, 21, 30))
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(30, 37, 52)))
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(30, 37, 52)))
                                 .rounding(Rounding::same(6.0)),
                             );
                             if lbl.clicked() {
@@ -1824,7 +1824,7 @@ impl eframe::App for SiloApp {
                                     .size(11.0),
                             )
                             .fill(Color32::from_rgb(17, 21, 30))
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(30, 37, 52)))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(30, 37, 52)))
                             .rounding(Rounding::same(4.0)),
                         );
                         if edit_btn.clicked() {
@@ -1867,7 +1867,7 @@ impl eframe::App for SiloApp {
                                 Color32::from_rgb(17, 21, 30)
                             })
                             .stroke(Stroke::new(
-                                1.0,
+                                1.0_f32,
                                 if is_server_active {
                                     Color32::from_rgb(56, 189, 248)
                                 } else {
@@ -1908,7 +1908,7 @@ impl eframe::App for SiloApp {
                                         .size(11.0),
                                 )
                                 .fill(Color32::from_rgb(17, 21, 30))
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(30, 37, 52)))
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(30, 37, 52)))
                                 .rounding(Rounding::same(4.0)),
                             ).on_hover_text("Sticky Instance Routing: Click to clear affinity and re-route to fastest endpoint");
 
@@ -1929,7 +1929,7 @@ impl eframe::App for SiloApp {
                         if self.is_generating {
                             Frame::none()
                                 .fill(Color32::from_rgb(36, 28, 16))
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(245, 158, 11)))
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(245, 158, 11)))
                                 .rounding(Rounding::same(6.0))
                                 .inner_margin(Margin::symmetric(8.0, 3.0))
                                 .show(ui, |ui| {
@@ -1942,7 +1942,7 @@ impl eframe::App for SiloApp {
                         } else {
                             Frame::none()
                                 .fill(Color32::from_rgb(14, 26, 20))
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(34, 197, 94)))
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(34, 197, 94)))
                                 .rounding(Rounding::same(6.0))
                                 .inner_margin(Margin::symmetric(8.0, 3.0))
                                 .show(ui, |ui| {
@@ -1972,7 +1972,7 @@ impl eframe::App for SiloApp {
                                             .size(11.5),
                                     )
                                     .fill(Color32::from_rgb(17, 21, 30))
-                                    .stroke(Stroke::new(1.0, Color32::from_rgb(30, 37, 52)))
+                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(30, 37, 52)))
                                     .rounding(Rounding::same(6.0)),
                                 )
                                 .clicked()
@@ -2012,7 +2012,7 @@ impl eframe::App for SiloApp {
                                         .size(11.5),
                                 )
                                 .fill(if is_ctx_open { Color32::from_rgb(14, 28, 24) } else { Color32::from_rgb(16, 20, 28) })
-                                .stroke(Stroke::new(1.0, if is_ctx_open { Color32::from_rgb(28, 64, 52) } else { Color32::from_rgb(28, 36, 50) }))
+                                .stroke(Stroke::new(1.0_f32, if is_ctx_open { Color32::from_rgb(28, 64, 52) } else { Color32::from_rgb(28, 36, 50) }))
                                 .rounding(Rounding::same(5.0)),
                             );
                             if ctx_btn.clicked() {
@@ -2030,7 +2030,7 @@ impl eframe::App for SiloApp {
                                         .size(11.5),
                                 )
                                 .fill(if is_vault_open { Color32::from_rgb(30, 20, 28) } else { Color32::from_rgb(16, 20, 28) })
-                                .stroke(Stroke::new(1.0, if is_vault_open { Color32::from_rgb(70, 35, 60) } else { Color32::from_rgb(28, 36, 50) }))
+                                .stroke(Stroke::new(1.0_f32, if is_vault_open { Color32::from_rgb(70, 35, 60) } else { Color32::from_rgb(28, 36, 50) }))
                                 .rounding(Rounding::same(5.0)),
                             );
                             if vault_btn.clicked() {
@@ -2047,7 +2047,7 @@ impl eframe::App for SiloApp {
                                         .size(11.5),
                                 )
                                 .fill(if is_deep { Color32::from_rgb(34, 18, 46) } else { Color32::from_rgb(16, 20, 28) })
-                                .stroke(Stroke::new(1.0, if is_deep { Color32::from_rgb(147, 51, 234) } else { Color32::from_rgb(28, 36, 50) }))
+                                .stroke(Stroke::new(1.0_f32, if is_deep { Color32::from_rgb(147, 51, 234) } else { Color32::from_rgb(28, 36, 50) }))
                                 .rounding(Rounding::same(5.0)),
                             );
                             if deep_btn.clicked() {
@@ -2113,7 +2113,7 @@ impl eframe::App for SiloApp {
                 .frame(
                     Frame::none()
                         .fill(Color32::from_rgb(11, 13, 18))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(22, 26, 36)))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(22, 26, 36)))
                         .inner_margin(Margin::symmetric(10.0, 10.0)),
                 )
                 .default_width(260.0)
@@ -2140,9 +2140,9 @@ impl eframe::App for SiloApp {
                         };
 
                         let border_stroke = if is_settings_open {
-                            Stroke::new(1.0, Color32::from_rgb(38, 48, 68))
+                            Stroke::new(1.0_f32, Color32::from_rgb(38, 48, 68))
                         } else if is_hov {
-                            Stroke::new(1.0, Color32::from_rgb(26, 32, 44))
+                            Stroke::new(1.0_f32, Color32::from_rgb(26, 32, 44))
                         } else {
                             Stroke::NONE
                         };
@@ -2198,7 +2198,7 @@ impl eframe::App for SiloApp {
                                     .size(12.0),
                             )
                             .fill(Color32::from_rgb(18, 22, 30))
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(34, 42, 58)))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(34, 42, 58)))
                             .rounding(Rounding::same(7.0))
                             .min_size(Vec2::new(side_w, 32.0));
 
@@ -2211,7 +2211,7 @@ impl eframe::App for SiloApp {
                             // Search box
                             Frame::none()
                                 .fill(Color32::from_rgb(14, 17, 24))
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(24, 30, 42)))
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(24, 30, 42)))
                                 .rounding(Rounding::same(6.0))
                                 .inner_margin(Margin::symmetric(8.0, 5.0))
                                 .show(ui, |ui| {
@@ -2261,9 +2261,9 @@ impl eframe::App for SiloApp {
                                         };
 
                                         let border_stroke = if is_active {
-                                            Stroke::new(1.0, Color32::from_rgb(38, 48, 68))
+                                            Stroke::new(1.0_f32, Color32::from_rgb(38, 48, 68))
                                         } else if is_hovered {
-                                            Stroke::new(1.0, Color32::from_rgb(26, 32, 44))
+                                            Stroke::new(1.0_f32, Color32::from_rgb(26, 32, 44))
                                         } else {
                                             Stroke::NONE
                                         };
@@ -2412,7 +2412,7 @@ impl eframe::App for SiloApp {
                         ui.set_max_width(max_dock_w.min(avail_w - 8.0));
                         Frame::none()
                             .fill(Color32::from_rgb(14, 18, 25))
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(26, 33, 46)))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(26, 33, 46)))
                             .rounding(Rounding::same(12.0))
                             .shadow(egui::epaint::Shadow {
                                 offset: egui::vec2(0.0, 2.5),
@@ -2428,7 +2428,7 @@ impl eframe::App for SiloApp {
                                         if ui.add(
                                             egui::Button::new(RichText::new("Stop").color(Color32::from_rgb(255, 100, 100)).strong().size(11.0))
                                                 .fill(Color32::from_rgb(45, 20, 25))
-                                                .stroke(Stroke::new(1.0, Color32::from_rgb(220, 38, 38)))
+                                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(220, 38, 38)))
                                                 .rounding(Rounding::same(4.0)),
                                         ).clicked() {
                                             self.cancel_current_generation();
@@ -2447,7 +2447,7 @@ impl eframe::App for SiloApp {
                                         for (idx, att) in self.staged_images.iter().enumerate() {
                                             Frame::none()
                                                 .fill(Color32::from_rgb(14, 18, 28))
-                                                .stroke(Stroke::new(1.0, Color32::from_rgb(59, 130, 246)))
+                                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(59, 130, 246)))
                                                 .rounding(Rounding::same(6.0))
                                                 .inner_margin(Margin::same(4.0))
                                                 .show(ui, |ui| {
@@ -2523,7 +2523,7 @@ impl eframe::App for SiloApp {
                                         ui.add(
                                             egui::Button::new(RichText::new(text).color(Color32::from_rgb(148, 163, 184)).size(11.0))
                                                 .fill(Color32::from_rgb(18, 22, 30))
-                                                .stroke(Stroke::new(1.0, Color32::from_rgb(30, 36, 48)))
+                                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(30, 36, 48)))
                                                 .rounding(Rounding::same(5.0)),
                                         )
                                     };
@@ -2559,7 +2559,7 @@ impl eframe::App for SiloApp {
                                                 .size(12.5),
                                         )
                                         .fill(if can_send { Color32::from_rgb(30, 41, 59) } else { Color32::from_rgb(18, 22, 30) })
-                                        .stroke(Stroke::new(1.0, if can_send { Color32::from_rgb(71, 85, 105) } else { Color32::from_rgb(30, 38, 50) }))
+                                        .stroke(Stroke::new(1.0_f32, if can_send { Color32::from_rgb(71, 85, 105) } else { Color32::from_rgb(30, 38, 50) }))
                                         .rounding(Rounding::same(7.0))
                                         .min_size(Vec2::new(84.0, 26.0));
 
@@ -2580,7 +2580,7 @@ impl eframe::App for SiloApp {
                 .frame(
                     Frame::none()
                         .fill(Color32::from_rgb(10, 12, 18))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(24, 30, 44)))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(24, 30, 44)))
                         .inner_margin(Margin::symmetric(12.0, 10.0)),
                 )
                 .default_width(380.0)
@@ -2616,7 +2616,7 @@ impl eframe::App for SiloApp {
                             for log in &self.process_logs {
                                 Frame::none()
                                     .fill(Color32::from_rgb(14, 17, 24))
-                                    .stroke(Stroke::new(1.0, Color32::from_rgb(26, 32, 46)))
+                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(26, 32, 46)))
                                     .rounding(Rounding::same(6.0))
                                     .inner_margin(Margin::same(8.0))
                                     .show(ui, |ui| {
@@ -2741,7 +2741,7 @@ impl eframe::App for SiloApp {
                                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                                                         Frame::none()
                                                             .fill(Color32::from_rgb(18, 24, 35))
-                                                                    .stroke(Stroke::new(1.0, Color32::from_rgb(32, 44, 66)))
+                                                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(32, 44, 66)))
                                                                     .rounding(Rounding::same(10.0))
                                                                     .inner_margin(Margin::same(12.0))
                                                                     .show(ui, |ui| {
@@ -2754,7 +2754,7 @@ impl eframe::App for SiloApp {
                                                                             let edit_btn = ui.add(
                                                                                 egui::Button::new(RichText::new(edit_text).color(if is_confirm_edit { Color32::from_rgb(252, 165, 165) } else { Color32::from_rgb(148, 163, 184) }).size(11.0))
                                                                                     .fill(if is_confirm_edit { Color32::from_rgb(50, 20, 25) } else { Color32::from_rgb(20, 28, 42) })
-                                                                                    .stroke(Stroke::new(1.0, if is_confirm_edit { Color32::from_rgb(239, 68, 68) } else { Color32::from_rgb(38, 52, 78) }))
+                                                                                    .stroke(Stroke::new(1.0_f32, if is_confirm_edit { Color32::from_rgb(239, 68, 68) } else { Color32::from_rgb(38, 52, 78) }))
                                                                                     .rounding(Rounding::same(4.0)),
                                                                             );
                                                                             if edit_btn.clicked() {
@@ -2773,7 +2773,7 @@ impl eframe::App for SiloApp {
                                                                             let retry_btn = ui.add(
                                                                                 egui::Button::new(RichText::new(retry_text).color(if is_confirm_retry { Color32::from_rgb(252, 165, 165) } else { Color32::from_rgb(148, 163, 184) }).size(11.0))
                                                                                     .fill(if is_confirm_retry { Color32::from_rgb(50, 20, 25) } else { Color32::from_rgb(20, 28, 42) })
-                                                                                    .stroke(Stroke::new(1.0, if is_confirm_retry { Color32::from_rgb(239, 68, 68) } else { Color32::from_rgb(38, 52, 78) }))
+                                                                                    .stroke(Stroke::new(1.0_f32, if is_confirm_retry { Color32::from_rgb(239, 68, 68) } else { Color32::from_rgb(38, 52, 78) }))
                                                                                     .rounding(Rounding::same(4.0)),
                                                                             );
                                                                             if retry_btn.clicked() {
@@ -2793,7 +2793,7 @@ impl eframe::App for SiloApp {
                                                                                 if let Some(bytes) = att.raw_bytes() {
                                                                                     Frame::none()
                                                                                         .fill(Color32::from_rgb(12, 16, 24))
-                                                                                        .stroke(Stroke::new(1.0, Color32::from_rgb(45, 60, 90)))
+                                                                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 60, 90)))
                                                                                         .rounding(Rounding::same(8.0))
                                                                                         .inner_margin(Margin::same(4.0))
                                                                                         .show(ui, |ui| {
@@ -2822,7 +2822,7 @@ impl eframe::App for SiloApp {
                                                                             .show(ui, |ui| {
                                                                                 Frame::none()
                                                                                     .fill(Color32::from_rgb(11, 14, 20))
-                                                                                    .stroke(Stroke::new(1.0, Color32::from_rgb(26, 33, 46)))
+                                                                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(26, 33, 46)))
                                                                                     .rounding(Rounding::same(6.0))
                                                                                     .inner_margin(Margin::same(8.0))
                                                                                     .show(ui, |ui| {
@@ -2856,7 +2856,7 @@ impl eframe::App for SiloApp {
                                                 let bubble_w = (ui.available_width() - 4.0).max(100.0);
                                                 Frame::none()
                                                     .fill(Color32::from_rgb(17, 21, 30))
-                                                    .stroke(Stroke::new(1.0, Color32::from_rgb(30, 38, 54)))
+                                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(30, 38, 54)))
                                                     .rounding(Rounding::same(8.0))
                                                     .shadow(egui::epaint::Shadow {
                                                         offset: egui::vec2(0.0, 1.5),
@@ -2873,7 +2873,7 @@ impl eframe::App for SiloApp {
                                                                 let copy_btn = ui.add(
                                                                     egui::Button::new(RichText::new("Copy").color(Color32::from_rgb(148, 163, 184)).size(11.0))
                                                                         .fill(Color32::from_rgb(26, 32, 46))
-                                                                        .stroke(Stroke::new(1.0, Color32::from_rgb(38, 48, 68)))
+                                                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 48, 68)))
                                                                         .rounding(Rounding::same(5.0)),
                                                                 );
                                                                 if copy_btn.clicked() {
@@ -2887,7 +2887,7 @@ impl eframe::App for SiloApp {
                                                                 let regen_btn = ui.add(
                                                                     egui::Button::new(RichText::new(regen_text).color(if is_confirm_regen { Color32::from_rgb(252, 165, 165) } else { Color32::from_rgb(148, 163, 184) }).size(11.0))
                                                                         .fill(if is_confirm_regen { Color32::from_rgb(50, 20, 25) } else { Color32::from_rgb(26, 32, 46) })
-                                                                        .stroke(Stroke::new(1.0, if is_confirm_regen { Color32::from_rgb(239, 68, 68) } else { Color32::from_rgb(38, 48, 68) }))
+                                                                        .stroke(Stroke::new(1.0_f32, if is_confirm_regen { Color32::from_rgb(239, 68, 68) } else { Color32::from_rgb(38, 48, 68) }))
                                                                         .rounding(Rounding::same(5.0)),
                                                                 );
                                                                 if regen_btn.clicked() {
@@ -2906,7 +2906,7 @@ impl eframe::App for SiloApp {
                                                                     let rewind_btn = ui.add(
                                                                         egui::Button::new(RichText::new(rewind_text).color(if is_confirm_rewind { Color32::from_rgb(252, 165, 165) } else { Color32::from_rgb(148, 163, 184) }).size(11.0))
                                                                             .fill(if is_confirm_rewind { Color32::from_rgb(50, 20, 25) } else { Color32::from_rgb(26, 32, 46) })
-                                                                            .stroke(Stroke::new(1.0, if is_confirm_rewind { Color32::from_rgb(239, 68, 68) } else { Color32::from_rgb(38, 48, 68) }))
+                                                                            .stroke(Stroke::new(1.0_f32, if is_confirm_rewind { Color32::from_rgb(239, 68, 68) } else { Color32::from_rgb(38, 48, 68) }))
                                                                             .rounding(Rounding::same(5.0)),
                                                                     );
                                                                     if rewind_btn.clicked() {
@@ -2969,7 +2969,7 @@ impl eframe::App for SiloApp {
                                                                 .show(ui, |ui| {
                                                                     Frame::none()
                                                                         .fill(Color32::from_rgb(12, 15, 22))
-                                                                        .stroke(Stroke::new(1.0, Color32::from_rgb(28, 36, 50)))
+                                                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(28, 36, 50)))
                                                                         .rounding(Rounding::same(6.0))
                                                                         .inner_margin(Margin::same(8.0))
                                                                         .show(ui, |ui| {
@@ -2989,7 +2989,7 @@ impl eframe::App for SiloApp {
                                                                                             .show(ui, |ui| {
                                                                                                 Frame::none()
                                                                                                     .fill(Color32::from_rgb(8, 10, 15))
-                                                                                                    .stroke(Stroke::new(1.0, Color32::from_rgb(22, 28, 40)))
+                                                                                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(22, 28, 40)))
                                                                                                     .rounding(Rounding::same(4.0))
                                                                                                     .inner_margin(Margin::same(6.0))
                                                                                                     .show(ui, |ui| {
@@ -3022,7 +3022,7 @@ impl eframe::App for SiloApp {
                                                                                             .show(ui, |ui| {
                                                                                                 Frame::none()
                                                                                                     .fill(Color32::from_rgb(8, 10, 15))
-                                                                                                    .stroke(Stroke::new(1.0, Color32::from_rgb(22, 28, 40)))
+                                                                                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(22, 28, 40)))
                                                                                                     .rounding(Rounding::same(4.0))
                                                                                                     .inner_margin(Margin::same(8.0))
                                                                                                     .show(ui, |ui| {
@@ -3090,7 +3090,7 @@ impl eframe::App for SiloApp {
                                     let bubble_w = (ui.available_width() - 4.0).max(100.0);
                                     Frame::none()
                                         .fill(Color32::from_rgb(17, 21, 30))
-                                        .stroke(Stroke::new(1.0, Color32::from_rgb(59, 130, 246)))
+                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(59, 130, 246)))
                                         .rounding(Rounding::same(8.0))
                                         .shadow(egui::epaint::Shadow {
                         offset: egui::vec2(0.0, 1.5),
@@ -3115,7 +3115,7 @@ impl eframe::App for SiloApp {
                                                     .show(ui, |ui| {
                                                         Frame::none()
                                                             .fill(Color32::from_rgb(14, 17, 24))
-                                                            .stroke(Stroke::new(1.0, Color32::from_rgb(26, 32, 46)))
+                                                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(26, 32, 46)))
                                                             .rounding(Rounding::same(6.0))
                                                             .inner_margin(Margin::same(8.0))
                                                             .show(ui, |ui| {
@@ -3128,7 +3128,7 @@ impl eframe::App for SiloApp {
                                             if !self.live_tool_draft.is_empty() {
                                                 Frame::none()
                                                     .fill(Color32::from_rgb(24, 20, 14))
-                                                    .stroke(Stroke::new(1.0, Color32::from_rgb(245, 158, 11)))
+                                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(245, 158, 11)))
                                                     .rounding(Rounding::same(6.0))
                                                     .inner_margin(Margin::same(8.0))
                                                     .show(ui, |ui| {
@@ -3226,7 +3226,7 @@ impl eframe::App for SiloApp {
                                     .size(12.5),
                             )
                             .fill(if is_srv { Color32::from_rgb(18, 26, 38) } else { Color32::TRANSPARENT })
-                            .stroke(if is_srv { Stroke::new(1.0, Color32::from_rgb(38, 54, 80)) } else { Stroke::NONE })
+                            .stroke(if is_srv { Stroke::new(1.0_f32, Color32::from_rgb(38, 54, 80)) } else { Stroke::NONE })
                             .rounding(Rounding::same(6.0))
                             .min_size(Vec2::new(170.0, 32.0));
 
@@ -3245,7 +3245,7 @@ impl eframe::App for SiloApp {
                                     .size(12.5),
                             )
                             .fill(if is_ctx_tab { Color32::from_rgb(14, 28, 24) } else { Color32::TRANSPARENT })
-                            .stroke(if is_ctx_tab { Stroke::new(1.0, Color32::from_rgb(28, 64, 52)) } else { Stroke::NONE })
+                            .stroke(if is_ctx_tab { Stroke::new(1.0_f32, Color32::from_rgb(28, 64, 52)) } else { Stroke::NONE })
                             .rounding(Rounding::same(6.0))
                             .min_size(Vec2::new(170.0, 32.0));
 
@@ -3264,7 +3264,7 @@ impl eframe::App for SiloApp {
                                     .size(12.5),
                             )
                             .fill(if is_vlt { Color32::from_rgb(30, 20, 28) } else { Color32::TRANSPARENT })
-                            .stroke(if is_vlt { Stroke::new(1.0, Color32::from_rgb(70, 35, 60)) } else { Stroke::NONE })
+                            .stroke(if is_vlt { Stroke::new(1.0_f32, Color32::from_rgb(70, 35, 60)) } else { Stroke::NONE })
                             .rounding(Rounding::same(6.0))
                             .min_size(Vec2::new(170.0, 32.0));
 
@@ -3431,7 +3431,7 @@ impl eframe::App for SiloApp {
                                             // 2. Temporal Anchor
                                             Frame::none()
                                                 .fill(Color32::from_rgb(16, 20, 28))
-                                                .stroke(Stroke::new(1.0, Color32::from_rgb(28, 36, 50)))
+                                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(28, 36, 50)))
                                                 .rounding(Rounding::same(6.0))
                                                 .inner_margin(Margin::same(10.0))
                                                 .show(ui, |ui| {
@@ -3459,7 +3459,7 @@ impl eframe::App for SiloApp {
                                             // 3. Host Environment Spoofing
                                             Frame::none()
                                                 .fill(Color32::from_rgb(16, 20, 28))
-                                                .stroke(Stroke::new(1.0, Color32::from_rgb(28, 36, 50)))
+                                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(28, 36, 50)))
                                                 .rounding(Rounding::same(6.0))
                                                 .inner_margin(Margin::same(10.0))
                                                 .show(ui, |ui| {
@@ -3526,7 +3526,7 @@ impl eframe::App for SiloApp {
                                             // 4. Tools Capabilities
                                             Frame::none()
                                                 .fill(Color32::from_rgb(16, 20, 28))
-                                                .stroke(Stroke::new(1.0, Color32::from_rgb(28, 36, 50)))
+                                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(28, 36, 50)))
                                                 .rounding(Rounding::same(6.0))
                                                 .inner_margin(Margin::same(10.0))
                                                 .show(ui, |ui| {
@@ -3541,7 +3541,7 @@ impl eframe::App for SiloApp {
                                             // 5. Custom Directives
                                             Frame::none()
                                                 .fill(Color32::from_rgb(16, 20, 28))
-                                                .stroke(Stroke::new(1.0, Color32::from_rgb(28, 36, 50)))
+                                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(28, 36, 50)))
                                                 .rounding(Rounding::same(6.0))
                                                 .inner_margin(Margin::same(10.0))
                                                 .show(ui, |ui| {
@@ -3575,7 +3575,7 @@ impl eframe::App for SiloApp {
                                             // 6. Context Window & Generation Limits
                                             Frame::none()
                                                 .fill(Color32::from_rgb(16, 20, 28))
-                                                .stroke(Stroke::new(1.0, Color32::from_rgb(28, 36, 50)))
+                                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(28, 36, 50)))
                                                 .rounding(Rounding::same(6.0))
                                                 .inner_margin(Margin::same(10.0))
                                                 .show(ui, |ui| {
@@ -3657,7 +3657,7 @@ impl eframe::App for SiloApp {
                                             .show(ui, |ui| {
                                                 Frame::none()
                                                     .fill(Color32::from_rgb(10, 12, 16))
-                                                    .stroke(Stroke::new(1.0, Color32::from_rgb(24, 30, 42)))
+                                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(24, 30, 42)))
                                                     .rounding(Rounding::same(6.0))
                                                     .inner_margin(Margin::same(8.0))
                                                     .show(ui, |ui| {

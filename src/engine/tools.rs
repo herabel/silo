@@ -22,7 +22,9 @@ pub fn clear_active_scratchpad() {
 }
 
 pub async fn run_scratchpad(action: &str, content: &str) -> (bool, String) {
-    let mut buf = ACTIVE_SCRATCHPAD.write().unwrap();
+    let mut buf = ACTIVE_SCRATCHPAD
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
     match action {
         "read" => {
             if buf.is_empty() {
@@ -1196,17 +1198,26 @@ async fn fetch_arxiv_xml(client: &reqwest::Client, search_query: &str, max_resul
     resp.text().await.map_err(|e| format!("Failed to read arXiv response body: {}", e))
 }
 
-fn parse_arxiv_entries(xml: &str) -> Vec<String> {
-    let entry_re = match regex::Regex::new(r"(?s)<entry>(.*?)</entry>") {
-        Ok(r) => r,
-        Err(_) => return Vec::new(),
-    };
+static ARXIV_ENTRY_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"(?s)<entry>(.*?)</entry>").unwrap());
+static ARXIV_TITLE_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"(?s)<title>(.*?)</title>").unwrap());
+static ARXIV_SUMMARY_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"(?s)<summary>(.*?)</summary>").unwrap());
+static ARXIV_PUBLISHED_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"<published>(.*?)</published>").unwrap());
+static ARXIV_NAME_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"<name>(.*?)</name>").unwrap());
+static ARXIV_ID_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"<id>(.*?)</id>").unwrap());
 
-    let title_re = regex::Regex::new(r"(?s)<title>(.*?)</title>").unwrap();
-    let summary_re = regex::Regex::new(r"(?s)<summary>(.*?)</summary>").unwrap();
-    let published_re = regex::Regex::new(r"<published>(.*?)</published>").unwrap();
-    let name_re = regex::Regex::new(r"<name>(.*?)</name>").unwrap();
-    let id_re = regex::Regex::new(r"<id>(.*?)</id>").unwrap();
+fn parse_arxiv_entries(xml: &str) -> Vec<String> {
+    let entry_re = &*ARXIV_ENTRY_RE;
+    let title_re = &*ARXIV_TITLE_RE;
+    let summary_re = &*ARXIV_SUMMARY_RE;
+    let published_re = &*ARXIV_PUBLISHED_RE;
+    let name_re = &*ARXIV_NAME_RE;
+    let id_re = &*ARXIV_ID_RE;
 
     let mut papers = Vec::new();
 
