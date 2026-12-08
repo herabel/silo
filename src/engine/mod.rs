@@ -1,3 +1,4 @@
+pub mod agent;
 pub mod bm25;
 pub mod client;
 pub mod context_governor;
@@ -8,6 +9,7 @@ pub mod skills;
 pub mod stream_parser;
 pub mod tools;
 
+pub use agent::*;
 pub use bm25::*;
 pub use client::*;
 pub use context_governor::*;

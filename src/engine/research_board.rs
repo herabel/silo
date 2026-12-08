@@ -89,13 +89,16 @@ impl ResearchBoard {
 
     pub fn summary_brief(&self) -> String {
         let mut out = String::new();
+        let topic_short = if self.topic.chars().count() > 40 {
+            let end = self.topic.char_indices().nth(37).map(|(i, _)| i).unwrap_or(self.topic.len());
+            format!("{}...", &self.topic[..end])
+        } else {
+            self.topic.clone()
+        };
+
         out.push_str(&format!(
             "📋 [RESEARCH BOARD: {} | {} Findings, {} Verified Facts, {} Contradictions Tracked]\n",
-            if self.topic.len() > 40 {
-                format!("{}...", &self.topic[..37])
-            } else {
-                self.topic.clone()
-            },
+            topic_short,
             self.findings.len(),
             self.verified_facts.len(),
             self.contradictions.len()

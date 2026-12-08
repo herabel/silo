@@ -1,8 +1,8 @@
 use crate::engine::{
-    execute_tool, fetch_available_models, is_read_only_tool, stream_completion, strip_tool_tags, ModelInfo,
-    StreamUpdate,
+    execute_tool, fetch_available_models, run_agent_loop, strip_tool_tags, AgentConfig,
+    AgentEvent, ModelInfo, StreamUpdate, DEEP_RESEARCH_DIRECTIVE,
 };
-use crate::runtime_env::{build_configured_system_prompt, mask_output_data};
+use crate::runtime_env::build_configured_system_prompt;
 use crate::session::{
     ChatImageAttachment, ChatMessage, ContextConfig, CustomPromptMode, MessageRole, Session,
     SessionManager, ToolCallRecord, ToolStatus,
@@ -13,7 +13,6 @@ use std::path::PathBuf;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio_util::sync::CancellationToken;
-
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AppConfig {
@@ -50,7 +49,8 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn config_path() -> PathBuf {
-        let dir = if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        let dir = if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME"))
+        {
             PathBuf::from(home).join(".silo")
         } else {
             PathBuf::from(".silo")
@@ -80,48 +80,6 @@ impl AppConfig {
 const FONT_INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
 const FONT_INTER_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
 const FONT_JETBRAINS_MONO: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
-
-const DEEP_RESEARCH_DIRECTIVE: &str = r#"DEEP RESEARCH DIRECTIVE:
-You are an investigative technical analyst and systems engineer conducting exhaustive, deep technical investigations.
-Follow this mandatory Research Protocol:
-
-PHASE 0: RESEARCH AGENDA & HYPOTHESIS TRACKING (Step 1)
-- On your very first turn, invoke `scratchpad(action="set", content="...")` alongside your initial search to establish an explicit checklist of investigation angles (e.g. theoretical foundations, microarchitectural vectors, compiler pitfalls, adversarial contradictions).
-- As you investigate, update your scratchpad (`action="append"` or `"set"`) to check off completed areas and track emerging questions.
-- The scratchpad is 100% immune to context compaction and acts as your persistent agenda across 15-20 step investigations.
-
-PHASE 1: SCOUT & QUERY EXPANSION (Steps 1-3)
-- Execute multiple targeted `web_search` and `arxiv_search` queries across orthogonal dimensions:
-  * Theoretical mechanics & mathematical formulations.
-  * Real-world vulnerabilities, CVEs, and proof-of-concepts (e.g. timing leaks, side-channels).
-  * Implementation-level pitfalls (e.g. LLVM compiler optimization destroying constant-time in pure Rust vs C vs ASM).
-  * Microarchitectural & hardware side-channels (e.g. vector register port contention, variable division instructions, frequency scaling).
-- Always use specific technical keywords (2-5 words). Avoid long conversational phrases in search queries.
-
-PHASE 2: DEEP INGESTION & EVIDENCE RECORDING (Steps 4-10)
-- Call `fetch_arxiv_paper(paper_id, query)` on target academic papers to ingest full text into RAG and extract exact theorems, algorithms, and numbers.
-- Call `fetch_page(url, query)` on primary sources, official advisory sites, and papers.
-- As soon as concrete findings, CVEs, mechanisms, or numbers are discovered, record them into the encrypted Research Board using `record_finding(source, claim, details, caveats, verified)`.
-- Use `execute_python` to verify equations, timing differences, parameter calculations, or algorithmic steps.
-
-PHASE 3: ADVERSARIAL PROBING & CONTRADICTION ANALYSIS (Steps 11-16)
-- Actively search for contradictory perspectives, edge cases, and patch limitations:
-  * Does the patch completely eliminate side-channels, or do vector registers/subtle compiler flags reintroduce them?
-  * How do pure Rust crates (subtle, subtle-ng) interact with LLVM peephole optimizations vs handcrafted assembly?
-  * Record conflicting viewpoints using `record_contradiction(point, claim_a, source_a, claim_b, source_b, analysis)`.
-
-PHASE 4: EXHAUSTIVE SYNTHESIS (Final Step)
-- Synthesize an authoritative, publication-grade technical dossier structured as:
-  1. Executive Summary & Core Verdict
-  2. Theoretical & Mathematical Foundations
-  3. Root-Cause Vulnerability Mechanics (Instruction-level & algorithmic analysis)
-  4. Compiler & Implementation Pitfalls (Pure Rust vs C vs ASM, LLVM optimization risks)
-  5. Contradiction Analysis & Technical Debate Matrix
-  6. Defenses, Constant-Time Verification Tools & Hardening Recommendations
-  7. Verified Citation Matrix (DOIs, URLs, and source attribution).
-"#;
-
-const MAX_DEEP_FETCHES: usize = 8;
 
 const CALC_DIRECTIVE: &str = r#"[CALC DIRECTIVE]:
 The user requested a Python calculation or script execution. You MUST immediately invoke `execute_python(code)` to compute the exact result.
@@ -155,28 +113,38 @@ pub fn split_user_directive(content: &str) -> Option<(&'static str, &'static str
         return Some((icon, title, directive_part.trim(), user_part.trim()));
     }
 
-    if let Some(end_idx) = content.find("7. Verified Citation Matrix (DOIs, URLs, and source attribution).") {
-        let split_pos = end_idx + "7. Verified Citation Matrix (DOIs, URLs, and source attribution).".len();
+    if let Some(end_idx) =
+        content.find("7. Verified Citation Matrix (DOIs, URLs, and source attribution).")
+    {
+        let split_pos =
+            end_idx + "7. Verified Citation Matrix (DOIs, URLs, and source attribution).".len();
         let directive_part = content[..split_pos].trim();
         let user_part = content[split_pos..].trim().trim_start_matches("---").trim();
         return Some((icon, title, directive_part, user_part));
     }
 
-    if let Some(end_idx) = content.find("Once the execution result is returned, present the verified numerical answer.") {
-        let split_pos = end_idx + "Once the execution result is returned, present the verified numerical answer.".len();
+    if let Some(end_idx) = content
+        .find("Once the execution result is returned, present the verified numerical answer.")
+    {
+        let split_pos = end_idx
+            + "Once the execution result is returned, present the verified numerical answer.".len();
         let directive_part = content[..split_pos].trim();
         let user_part = content[split_pos..].trim().trim_start_matches("---").trim();
         return Some((icon, title, directive_part, user_part));
     }
 
-    if let Some(end_idx) = content.find("Once the execution output is returned, inspect stdout/stderr and present the results.") {
+    if let Some(end_idx) = content.find(
+        "Once the execution output is returned, inspect stdout/stderr and present the results.",
+    ) {
         let split_pos = end_idx + "Once the execution output is returned, inspect stdout/stderr and present the results.".len();
         let directive_part = content[..split_pos].trim();
         let user_part = content[split_pos..].trim().trim_start_matches("---").trim();
         return Some((icon, title, directive_part, user_part));
     }
 
-    if let Some(end_idx) = content.find("Once the skill output is returned, review the output and present the result to the user.") {
+    if let Some(end_idx) = content.find(
+        "Once the skill output is returned, review the output and present the result to the user.",
+    ) {
         let split_pos = end_idx + "Once the skill output is returned, review the output and present the result to the user.".len();
         let directive_part = content[..split_pos].trim();
         let user_part = content[split_pos..].trim().trim_start_matches("---").trim();
@@ -217,13 +185,10 @@ pub struct SiloApp {
     pub show_context_settings: bool,
     pub is_generating: bool,
     pub is_deep_active: bool,
-    pub deep_fetch_count: usize,
-    pub transitional_nudge_count: usize,
-    pub empty_recovery_count: usize,
     pub forced_tool: Option<String>,
     pub confirm_rollback: Option<String>,
     pub cancel_token: Option<CancellationToken>,
-    pub rx: Option<UnboundedReceiver<StreamUpdate>>,
+    pub agent_rx: Option<UnboundedReceiver<AgentEvent>>,
     pub tool_rx: Option<UnboundedReceiver<(String, String, bool, String)>>,
     pub tool_tx: Option<UnboundedSender<(String, String, bool, String)>>,
     pub live_thinking: String,
@@ -327,10 +292,9 @@ impl SiloApp {
 
         // System symbol fallbacks
         if let Ok(data) = std::fs::read("C:\\Windows\\Fonts\\seguisym.ttf") {
-            fonts.font_data.insert(
-                "segoe_sym".to_owned(),
-                egui::FontData::from_owned(data),
-            );
+            fonts
+                .font_data
+                .insert("segoe_sym".to_owned(), egui::FontData::from_owned(data));
             fonts
                 .families
                 .get_mut(&egui::FontFamily::Proportional)
@@ -489,13 +453,10 @@ impl SiloApp {
             show_context_settings: false,
             is_generating: false,
             is_deep_active: false,
-            deep_fetch_count: 0,
-            transitional_nudge_count: 0,
-            empty_recovery_count: 0,
             forced_tool: None,
             confirm_rollback: None,
             cancel_token: None,
-            rx: None,
+            agent_rx: None,
             tool_rx: None,
             tool_tx: None,
             live_thinking: String::new(),
@@ -608,7 +569,7 @@ impl SiloApp {
             token.cancel();
         }
         self.is_generating = false;
-        self.rx = None;
+        self.agent_rx = None;
         self.tool_rx = None;
         self.tool_tx = None;
         self.pending_tool_calls.clear();
@@ -628,7 +589,9 @@ impl SiloApp {
             match target {
                 RollbackTarget::EditUser(msg_id) => {
                     if let Some(idx) = sess.messages.iter().position(|m| m.id == msg_id) {
-                        let clean_text = if let Some((_, _, _, user_p)) = split_user_directive(&sess.messages[idx].content) {
+                        let clean_text = if let Some((_, _, _, user_p)) =
+                            split_user_directive(&sess.messages[idx].content)
+                        {
                             user_p.to_string()
                         } else {
                             sess.messages[idx].content.clone()
@@ -784,9 +747,6 @@ impl SiloApp {
         };
 
         self.is_deep_active = effective_deep;
-        self.deep_fetch_count = 0;
-        self.transitional_nudge_count = 0;
-        self.empty_recovery_count = 0;
         self.forced_tool = forced_tool;
 
         if effective_deep {
@@ -829,86 +789,199 @@ impl SiloApp {
         self.cancel_token = Some(cancel_token.clone());
 
         let (tx, rx) = unbounded_channel();
-        self.rx = Some(rx);
+        self.agent_rx = Some(rx);
 
         let model = self.selected_model.clone();
         let system_prompt = build_configured_system_prompt(&sess.context_config);
         let messages = sess.messages.clone();
 
         // Register active image bytes in secure in-memory context for tools
-        let active_img_bytes = sess.messages.iter().rev()
+        let active_img_bytes = sess
+            .messages
+            .iter()
+            .rev()
             .find_map(|m| m.images.first().and_then(|img| img.raw_bytes()));
         crate::engine::set_active_session_image(active_img_bytes);
 
-        let enable_tools = if !sess.context_config.enable_tools {
-            false
-        } else { !(self.is_deep_active && self.deep_fetch_count >= MAX_DEEP_FETCHES) };
-
         let forced_tool = self.forced_tool.take();
 
-        let approx_context_tokens = sess.messages.iter().map(|m| m.content.len()).sum::<usize>() / 4;
+        let approx_context_tokens =
+            sess.messages.iter().map(|m| m.content.len()).sum::<usize>() / 4;
         let route_action = if let Ok(reg) = crate::engine::router::GLOBAL_INSTANCE_REGISTRY.read() {
-            self.routing_policy.decide_route(&sess.routing, &reg, approx_context_tokens)
+            self.routing_policy
+                .decide_route(&sess.routing, &reg, approx_context_tokens)
         } else {
-            crate::engine::router::RoutingAction::FallbackDefault { reason: "Registry lock poisoned" }
+            crate::engine::router::RoutingAction::FallbackDefault {
+                reason: "Registry lock poisoned",
+            }
         };
 
         let (base_url, api_key) = match route_action {
-            crate::engine::router::RoutingAction::UsePinned { instance_id, reason } => {
+            crate::engine::router::RoutingAction::UsePinned {
+                instance_id,
+                reason,
+            } => {
                 sess.routing.pinned_instance_id = Some(instance_id.clone());
-                self.process_logs.push(format!("◈ [Router] Affinity: {} ({})", instance_id, reason));
+                self.process_logs
+                    .push(format!("◈ [Router] Affinity: {} ({})", instance_id, reason));
                 if let Ok(reg) = crate::engine::router::GLOBAL_INSTANCE_REGISTRY.read() {
                     if let Some(inst) = reg.get(&instance_id) {
                         if instance_id == "primary" {
-                            (self.server_url.clone(), if self.api_key.trim().is_empty() { None } else { Some(self.api_key.trim().to_string()) })
+                            (
+                                self.server_url.clone(),
+                                if self.api_key.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(self.api_key.trim().to_string())
+                                },
+                            )
                         } else {
-                            (inst.base_url.clone(), inst.api_key.clone().or_else(|| if self.api_key.trim().is_empty() { None } else { Some(self.api_key.trim().to_string()) }))
+                            (
+                                inst.base_url.clone(),
+                                inst.api_key.clone().or_else(|| {
+                                    if self.api_key.trim().is_empty() {
+                                        None
+                                    } else {
+                                        Some(self.api_key.trim().to_string())
+                                    }
+                                }),
+                            )
                         }
                     } else {
-                        (self.server_url.clone(), if self.api_key.trim().is_empty() { None } else { Some(self.api_key.trim().to_string()) })
+                        (
+                            self.server_url.clone(),
+                            if self.api_key.trim().is_empty() {
+                                None
+                            } else {
+                                Some(self.api_key.trim().to_string())
+                            },
+                        )
                     }
                 } else {
-                    (self.server_url.clone(), if self.api_key.trim().is_empty() { None } else { Some(self.api_key.trim().to_string()) })
+                    (
+                        self.server_url.clone(),
+                        if self.api_key.trim().is_empty() {
+                            None
+                        } else {
+                            Some(self.api_key.trim().to_string())
+                        },
+                    )
                 }
             }
-            crate::engine::router::RoutingAction::EvictAndSwitch { old_instance_id, new_instance_id, reason } => {
-                self.process_logs.push(format!("◈ [Router] SLA Eviction: {} -> {} ({:?})", old_instance_id, new_instance_id, reason));
+            crate::engine::router::RoutingAction::EvictAndSwitch {
+                old_instance_id,
+                new_instance_id,
+                reason,
+            } => {
+                self.process_logs.push(format!(
+                    "◈ [Router] SLA Eviction: {} -> {} ({:?})",
+                    old_instance_id, new_instance_id, reason
+                ));
                 sess.routing.pinned_instance_id = Some(new_instance_id.clone());
                 sess.routing.consecutive_slow_turns = 0;
                 if let Ok(reg) = crate::engine::router::GLOBAL_INSTANCE_REGISTRY.read() {
                     if let Some(inst) = reg.get(&new_instance_id) {
                         if new_instance_id == "primary" {
-                            (self.server_url.clone(), if self.api_key.trim().is_empty() { None } else { Some(self.api_key.trim().to_string()) })
+                            (
+                                self.server_url.clone(),
+                                if self.api_key.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(self.api_key.trim().to_string())
+                                },
+                            )
                         } else {
-                            (inst.base_url.clone(), inst.api_key.clone().or_else(|| if self.api_key.trim().is_empty() { None } else { Some(self.api_key.trim().to_string()) }))
+                            (
+                                inst.base_url.clone(),
+                                inst.api_key.clone().or_else(|| {
+                                    if self.api_key.trim().is_empty() {
+                                        None
+                                    } else {
+                                        Some(self.api_key.trim().to_string())
+                                    }
+                                }),
+                            )
                         }
                     } else {
-                        (self.server_url.clone(), if self.api_key.trim().is_empty() { None } else { Some(self.api_key.trim().to_string()) })
+                        (
+                            self.server_url.clone(),
+                            if self.api_key.trim().is_empty() {
+                                None
+                            } else {
+                                Some(self.api_key.trim().to_string())
+                            },
+                        )
                     }
                 } else {
-                    (self.server_url.clone(), if self.api_key.trim().is_empty() { None } else { Some(self.api_key.trim().to_string()) })
+                    (
+                        self.server_url.clone(),
+                        if self.api_key.trim().is_empty() {
+                            None
+                        } else {
+                            Some(self.api_key.trim().to_string())
+                        },
+                    )
                 }
             }
             crate::engine::router::RoutingAction::InitialSelection { instance_id } => {
                 sess.routing.pinned_instance_id = Some(instance_id.clone());
-                self.process_logs.push(format!("◈ [Router] Instance selection: {}", instance_id));
+                self.process_logs
+                    .push(format!("◈ [Router] Instance selection: {}", instance_id));
                 if let Ok(reg) = crate::engine::router::GLOBAL_INSTANCE_REGISTRY.read() {
                     if let Some(inst) = reg.get(&instance_id) {
                         if instance_id == "primary" {
-                            (self.server_url.clone(), if self.api_key.trim().is_empty() { None } else { Some(self.api_key.trim().to_string()) })
+                            (
+                                self.server_url.clone(),
+                                if self.api_key.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(self.api_key.trim().to_string())
+                                },
+                            )
                         } else {
-                            (inst.base_url.clone(), inst.api_key.clone().or_else(|| if self.api_key.trim().is_empty() { None } else { Some(self.api_key.trim().to_string()) }))
+                            (
+                                inst.base_url.clone(),
+                                inst.api_key.clone().or_else(|| {
+                                    if self.api_key.trim().is_empty() {
+                                        None
+                                    } else {
+                                        Some(self.api_key.trim().to_string())
+                                    }
+                                }),
+                            )
                         }
                     } else {
-                        (self.server_url.clone(), if self.api_key.trim().is_empty() { None } else { Some(self.api_key.trim().to_string()) })
+                        (
+                            self.server_url.clone(),
+                            if self.api_key.trim().is_empty() {
+                                None
+                            } else {
+                                Some(self.api_key.trim().to_string())
+                            },
+                        )
                     }
                 } else {
-                    (self.server_url.clone(), if self.api_key.trim().is_empty() { None } else { Some(self.api_key.trim().to_string()) })
+                    (
+                        self.server_url.clone(),
+                        if self.api_key.trim().is_empty() {
+                            None
+                        } else {
+                            Some(self.api_key.trim().to_string())
+                        },
+                    )
                 }
             }
             crate::engine::router::RoutingAction::FallbackDefault { reason } => {
-                self.process_logs.push(format!("◈ [Router] Default endpoint ({})", reason));
-                (self.server_url.clone(), if self.api_key.trim().is_empty() { None } else { Some(self.api_key.trim().to_string()) })
+                self.process_logs
+                    .push(format!("◈ [Router] Default endpoint ({})", reason));
+                (
+                    self.server_url.clone(),
+                    if self.api_key.trim().is_empty() {
+                        None
+                    } else {
+                        Some(self.api_key.trim().to_string())
+                    },
+                )
             }
         };
 
@@ -916,24 +989,19 @@ impl SiloApp {
             active.routing = sess.routing.clone();
         }
 
-        let context_window = sess.context_config.context_window_tokens;
-        let max_output = sess.context_config.max_output_tokens;
+        let mut agent_cfg = AgentConfig::new(
+            base_url,
+            api_key,
+            model,
+            system_prompt,
+            sess.context_config.clone(),
+            self.is_deep_active,
+            None,
+        );
+        agent_cfg.initial_forced_tool = forced_tool;
 
         self.tokio_handle.spawn(async move {
-            stream_completion(
-                &base_url,
-                api_key.as_deref(),
-                &model,
-                &system_prompt,
-                &messages,
-                enable_tools,
-                forced_tool,
-                context_window,
-                max_output,
-                tx,
-                cancel_token,
-            )
-            .await;
+            run_agent_loop(messages, agent_cfg, tx, cancel_token).await;
         });
 
         self.status_message = "Generating...".to_string();
@@ -956,7 +1024,7 @@ impl SiloApp {
             name: tool_name.clone(),
             arguments: args_json.clone(),
             output: None,
-            status: ToolStatus::Pending,
+            status: ToolStatus::Running,
         };
 
         self.pending_tool_calls = vec![tc.clone()];
@@ -968,24 +1036,76 @@ impl SiloApp {
         }
         self.save_active_session();
 
-        self.execute_pending_tools();
+        let (tx, rx) = unbounded_channel();
+        self.tool_rx = Some(rx);
+        self.tool_tx = Some(tx.clone());
+        self.show_process_panel = true;
+        self.status_message = format!("Running tool: {}...", tool_name);
+
+        self.tokio_handle.spawn(async move {
+            let (ok, output) = execute_tool(&tool_name, &args_json).await;
+            let _ = tx.send((id, tool_name, ok, output));
+        });
     }
 
-    pub fn handle_stream_events(&mut self) {
-        if let Some(rx) = &mut self.rx {
-            let mut finished = false;
-            let mut final_content = String::new();
-            let mut final_thinking = None;
-            let mut has_error = None;
-            let mut new_tool_calls = Vec::new();
-            let mut pending_telemetry = None;
+    pub fn handle_agent_events(&mut self) {
+        let mut events = Vec::new();
+        if let Some(rx) = &mut self.agent_rx {
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+        } else {
+            return;
+        }
 
-            while let Ok(event) = rx.try_recv() {
-                match event {
+        let mut finish_stream = false;
+
+        for event in events {
+            match event {
+                AgentEvent::StepStarted {
+                    step,
+                    max_steps,
+                    enable_tools,
+                } => {
+                    self.live_content.clear();
+                    self.live_thinking.clear();
+                    self.live_tool_draft.clear();
+                    self.status_message = if self.is_deep_active {
+                        format!(
+                            "Deep Research [{}/{}] (tools: {})...",
+                            step, max_steps, enable_tools
+                        )
+                    } else {
+                        format!("Step [{}/{}]...", step, max_steps)
+                    };
+                }
+                AgentEvent::SynthesisPhaseEntered { mandate_message } => {
+                    self.process_logs.push(
+                        "[Synthesis Phase]: Research complete, synthesizing final dossier."
+                            .to_string(),
+                    );
+                    if let Some(sess) = self.active_session_mut() {
+                        sess.messages.push(mandate_message);
+                        sess.updated_at = chrono::Utc::now();
+                    }
+                    self.save_active_session();
+                    self.status_message = "Synthesizing final dossier...".to_string();
+                }
+                AgentEvent::EvidenceBoardInjected {
+                    chars,
+                    system_message,
+                } => {
+                    self.process_logs
+                        .push(format!("[Evidence Board]: Injected {} chars.", chars));
+                    if let Some(sess) = self.active_session_mut() {
+                        sess.messages.push(system_message);
+                        sess.updated_at = chrono::Utc::now();
+                    }
+                    self.save_active_session();
+                }
+                AgentEvent::Stream(su) => match su {
                     StreamUpdate::Token(t) => {
-                        if self.live_content.is_empty() && t.trim().is_empty() {
-                            // Skip leading empty whitespace
-                        } else {
+                        if !(self.live_content.is_empty() && t.trim().is_empty()) {
                             self.live_content.push_str(&t);
                         }
                     }
@@ -1003,369 +1123,195 @@ impl SiloApp {
                         self.last_request_payload = Some(p);
                     }
                     StreamUpdate::Telemetry { ttft_ms, tps, .. } => {
-                        pending_telemetry = Some((ttft_ms, tps));
-                    }
-                    StreamUpdate::Finished {
-                        full_content,
-                        full_thinking,
-                        tool_calls,
-                    } => {
-                        finished = true;
-                        final_content = full_content;
-                        final_thinking = full_thinking;
-                        for tc in tool_calls {
-                            new_tool_calls.push(ToolCallRecord {
-                                id: tc.id,
-                                name: tc.name,
-                                arguments: tc.arguments,
-                                output: None,
-                                status: ToolStatus::Pending,
-                            });
+                        let policy = self.routing_policy.clone();
+                        if let Some(sess) = self.active_session_mut() {
+                            let pinned = sess
+                                .routing
+                                .pinned_instance_id
+                                .clone()
+                                .unwrap_or_else(|| "primary".to_string());
+                            if let Ok(mut reg) =
+                                crate::engine::router::GLOBAL_INSTANCE_REGISTRY.write()
+                            {
+                                policy.update_after_turn(
+                                    &mut sess.routing,
+                                    &mut reg,
+                                    &pinned,
+                                    ttft_ms as f64,
+                                    tps,
+                                    false,
+                                    Some(200),
+                                );
+                            }
                         }
                     }
-                    StreamUpdate::Error(err) => {
-                        has_error = Some(err);
-                        finished = true;
-                    }
+                    StreamUpdate::Finished { .. } | StreamUpdate::Error(_) => {}
+                },
+                AgentEvent::Notice(msg) => {
+                    self.process_logs.push(msg);
                 }
-            }
-
-            if let Some((ttft_ms, tps)) = pending_telemetry {
-                let policy = self.routing_policy.clone();
-                if let Some(sess) = self.active_session_mut() {
-                    let pinned = sess
-                        .routing
-                        .pinned_instance_id
-                        .clone()
-                        .unwrap_or_else(|| "primary".to_string());
-                    if let Ok(mut reg) = crate::engine::router::GLOBAL_INSTANCE_REGISTRY.write() {
-                        policy.update_after_turn(
-                            &mut sess.routing,
-                            &mut reg,
-                            &pinned,
-                            ttft_ms as f64,
-                            tps,
-                            false,
-                            Some(200),
-                        );
-                    }
-                }
-            }
-
-            if has_error.is_some() {
-                let policy = self.routing_policy.clone();
-                if let Some(sess) = self.active_session_mut() {
-                    let pinned = sess
-                        .routing
-                        .pinned_instance_id
-                        .clone()
-                        .unwrap_or_else(|| "primary".to_string());
-                    if let Ok(mut reg) = crate::engine::router::GLOBAL_INSTANCE_REGISTRY.write() {
-                        policy.update_after_turn(
-                            &mut sess.routing,
-                            &mut reg,
-                            &pinned,
-                            0.0,
-                            0.0,
-                            true,
-                            None,
-                        );
-                    }
-                }
-            }
-
-            for tc in new_tool_calls {
-                self.pending_tool_calls.push(tc);
-            }
-
-            if finished {
-                self.is_generating = false;
-                self.rx = None;
-                self.live_tool_draft.clear();
-
-                if let Some(err) = has_error {
-                    self.status_message = format!("Error: {}", err);
+                AgentEvent::NudgeMessages {
+                    assistant,
+                    follow_up,
+                } => {
                     if let Some(sess) = self.active_session_mut() {
+                        sess.messages.push(assistant);
+                        sess.messages.push(follow_up);
+                        sess.updated_at = chrono::Utc::now();
+                    }
+                    self.save_active_session();
+                    self.live_content.clear();
+                    self.live_thinking.clear();
+                    self.live_tool_draft.clear();
+                }
+                AgentEvent::AssistantToolMessage(msg) => {
+                    self.pending_tool_calls = msg.tool_calls.clone();
+                    self.show_process_panel = true;
+                    if let Some(sess) = self.active_session_mut() {
+                        sess.messages.push(msg);
+                        sess.updated_at = chrono::Utc::now();
+                    }
+                    self.save_active_session();
+                    self.live_content.clear();
+                    self.live_thinking.clear();
+                    self.live_tool_draft.clear();
+                }
+                AgentEvent::ToolBatchStarted {
+                    batch_names,
+                    parallel,
+                } => {
+                    self.show_process_panel = true;
+                    if parallel {
+                        self.status_message =
+                            format!("Running {} tools in parallel...", batch_names.len());
+                    } else if let Some(name) = batch_names.first() {
+                        self.status_message = format!("Running tool: {}...", name);
+                    }
+                }
+                AgentEvent::ToolCompleted {
+                    tool_id,
+                    tool_name,
+                    ok,
+                    raw_output,
+                    masked_output,
+                    tool_message,
+                } => {
+                    self.process_logs
+                        .push(format!("[Tool {}]:
+{}", tool_name, raw_output));
+
+                    if let Some(tc) = self.pending_tool_calls.iter_mut().find(|t| t.id == tool_id)
+                    {
+                        tc.status = if ok {
+                            ToolStatus::Success
+                        } else {
+                            ToolStatus::Failed
+                        };
+                        tc.output = Some(masked_output.clone());
+                    }
+
+                    if let Some(sess) = self.active_session_mut() {
+                        let mut target_asst_idx = None;
+                        for (idx, msg) in sess.messages.iter_mut().enumerate().rev() {
+                            if msg.role == MessageRole::Assistant {
+                                if let Some(tc) = msg.tool_calls.iter_mut().find(|t| t.id == tool_id)
+                                {
+                                    tc.status = if ok {
+                                        ToolStatus::Success
+                                    } else {
+                                        ToolStatus::Failed
+                                    };
+                                    tc.output = Some(masked_output.clone());
+                                    target_asst_idx = Some(idx);
+                                    break;
+                                }
+                            }
+                        }
+
+                        if let Some(asst_idx) = target_asst_idx {
+                            let tool_order: Vec<String> = sess.messages[asst_idx]
+                                .tool_calls
+                                .iter()
+                                .map(|tc| tc.id.clone())
+                                .collect();
+                            sess.messages.push(tool_message);
+                            let start_idx = asst_idx + 1;
+                            let end_idx = sess.messages.len();
+                            if start_idx < end_idx {
+                                sess.messages[start_idx..end_idx].sort_by_key(|m| {
+                                    m.tool_call_id
+                                        .as_ref()
+                                        .and_then(|id| tool_order.iter().position(|x| x == id))
+                                        .unwrap_or(usize::MAX)
+                                });
+                            }
+                        } else {
+                            sess.messages.push(tool_message);
+                        }
+                        sess.updated_at = chrono::Utc::now();
+                    }
+                    self.save_active_session();
+                }
+                AgentEvent::AssistantFinalMessage(msg) => {
+                    if let Some(sess) = self.active_session_mut() {
+                        sess.messages.push(msg);
+                        sess.updated_at = chrono::Utc::now();
+                    }
+                    self.save_active_session();
+                    self.live_content.clear();
+                    self.live_thinking.clear();
+                    self.live_tool_draft.clear();
+                    self.pending_tool_calls.clear();
+                }
+                AgentEvent::Error(err) => {
+                    let policy = self.routing_policy.clone();
+                    if let Some(sess) = self.active_session_mut() {
+                        let pinned = sess
+                            .routing
+                            .pinned_instance_id
+                            .clone()
+                            .unwrap_or_else(|| "primary".to_string());
+                        if let Ok(mut reg) = crate::engine::router::GLOBAL_INSTANCE_REGISTRY.write()
+                        {
+                            policy.update_after_turn(
+                                &mut sess.routing,
+                                &mut reg,
+                                &pinned,
+                                0.0,
+                                0.0,
+                                true,
+                                None,
+                            );
+                        }
                         sess.messages
                             .push(ChatMessage::assistant(format!("[Error] {}", err), None));
                     }
                     self.save_active_session();
-                } else {
-                    let content = if !final_content.is_empty() {
-                        final_content
-                    } else {
-                        self.live_content.clone()
-                    };
-
-                    let thinking = if final_thinking.is_some() {
-                        final_thinking
-                    } else if !self.live_thinking.is_empty() {
-                        Some(self.live_thinking.clone())
-                    } else {
-                        None
-                    };
-
-                    // If the model already produced a substantive final answer / dossier, do not loop on trailing citations
-                    let trimmed_c = content.trim();
-                    let is_full_report = trimmed_c.len() > 600
-                        && (trimmed_c.contains('#')
-                            || trimmed_c.contains("|---|")
-                            || trimmed_c.contains("1.")
-                            || trimmed_c.contains("##"));
-                    if is_full_report {
-                        self.pending_tool_calls.clear();
-                    }
-
-                    // Check if tools need to be executed
-                    if !self.pending_tool_calls.is_empty() {
-                        let mut msg = ChatMessage::assistant(&content, thinking);
-                        msg.tool_calls = self.pending_tool_calls.clone();
-
-                        if let Some(sess) = self.active_session_mut() {
-                            sess.messages.push(msg);
-                        }
-                        self.save_active_session();
-
-                        self.execute_pending_tools();
-                    } else {
-                        let trimmed = content.trim();
-                        let lower_c = trimmed.to_lowercase();
-                        let is_transitional = self.is_deep_active
-                            && self.transitional_nudge_count < 5
-                            && !trimmed.is_empty()
-                            && (trimmed.len() < 700
-                                && (!trimmed.contains('#')
-                                    || lower_c.contains("запрос")
-                                    || lower_c.contains("поищ")
-                                    || lower_c.contains("ищу")
-                                    || lower_c.contains("дополн")
-                                    || lower_c.contains("провер")
-                                    || lower_c.contains("изуч")
-                                    || lower_c.contains("переход")
-                                    || lower_c.contains("соберу")
-                                    || lower_c.contains("собираю")
-                                    || lower_c.contains("сейчас")
-                                    || lower_c.contains("найду")
-                                    || lower_c.contains("запускаю")
-                                    || lower_c.contains("search")
-                                    || lower_c.contains("fetch")
-                                    || lower_c.contains("query")
-                                    || lower_c.contains("look into")
-                                    || lower_c.contains("let me")
-                                    || lower_c.contains("investigate")
-                                    || lower_c.contains("параллельно")
-                                    || lower_c.contains("отправляю")
-                                    || lower_c.contains("читаю")));
-
-                        if is_transitional {
-                            self.transitional_nudge_count += 1;
-                            let fetch_count = self.deep_fetch_count;
-                            if let Some(sess) = self.active_session_mut() {
-                                sess.messages
-                                    .push(ChatMessage::assistant(&content, thinking));
-                                if fetch_count < MAX_DEEP_FETCHES {
-                                    sess.messages.push(ChatMessage::system("[CRITICAL RESEARCH DIRECTIVE]: Do NOT output conversational filler or statements of intent (such as 'Let me fetch...', 'I will look into...'). You MUST IMMEDIATELY invoke `arxiv_search(query)`, `web_search(query)`, or `fetch_page(url)` as a structured tool call. If all research is truly finished, output the final dossier immediately."));
-                                } else {
-                                    sess.messages.push(ChatMessage::system("[FINAL DOSSIER REQUIRED]: The research gathering phase is complete. Do NOT announce future searches. Synthesize and write the exhaustive, multi-section final research dossier now with all findings, metrics, and strategic conclusions."));
-                                }
-                                sess.updated_at = chrono::Utc::now();
-                            }
-                            self.save_active_session();
-                            self.live_content.clear();
-                            self.live_thinking.clear();
-                            // Keep tools active during transitional nudge!
-                            self.start_generation();
-                            return;
-                        }
-
-                        // 1. REASONING MATERIALIZATION NUDGE:
-                        // If model reasoned extensively (thinking is rich), but generated NO markdown text and NO tool calls:
-                        if trimmed.is_empty() {
-                            if let Some(th) = &thinking {
-                                if th.trim().len() > 100 && self.empty_recovery_count < 2 {
-                                    self.empty_recovery_count += 1;
-                                    
-                                    // Check if model in thinking wanted to use tools or research:
-                                    let th_lower = th.to_lowercase();
-                                    let wants_tools = self.is_deep_active && self.deep_fetch_count < MAX_DEEP_FETCHES && (
-                                        th_lower.contains("search") || th_lower.contains("arxiv") || th_lower.contains("paper") || th_lower.contains("fetch") || 
-                                        th_lower.contains("python") || th_lower.contains("run") ||
-                                        th_lower.contains("tool") || th_lower.contains("calculate")
-                                    );
-
-                                    if let Some(sess) = self.active_session_mut() {
-                                        sess.messages
-                                            .push(ChatMessage::assistant("", Some(th.clone())));
-                                        
-                                        if wants_tools {
-                                            sess.messages.push(ChatMessage::system(
-                                                "[ACTION REQUIRED]: You reasoned about calling tools, but did not invoke them. You MUST emit the structured tool call now (e.g. `arxiv_search`, `web_search`, `fetch_page`, or `execute_python`) to gather evidence before writing the final report."
-                                            ));
-                                        } else {
-                                            sess.messages.push(ChatMessage::system(
-                                                "[SYNTHESIZE DOSSIER]: Your internal reasoning and evidence gathering are complete. Now write the exhaustive, definitive final markdown dossier to the user immediately. Present all findings, model specifications, VRAM math, tokens/second, and concrete links. Do NOT call any more tools and do NOT output conversational filler."
-                                            ));
-                                        }
-                                        sess.updated_at = chrono::Utc::now();
-                                    }
-                                    self.save_active_session();
-                                    self.live_content.clear();
-                                    self.live_thinking.clear();
-                                    self.start_generation();
-                                    return;
-                                }
-                            }
-                        }
-
-                        // 2. EMPTY RESPONSE RECOVERY:
-                        // If model returned 0-2 tokens (empty response) right after receiving tool output,
-                        // do not emit a dead failure note — inject recovery directive and continue synthesis.
-                        let was_after_tool = self.active_session().is_some_and(|sess| {
-                            sess.messages
-                                .last()
-                                .is_some_and(|m| m.role == MessageRole::Tool)
-                        });
-
-                        if trimmed.is_empty() && was_after_tool && self.empty_recovery_count < 2 {
-                            self.empty_recovery_count += 1;
-                            if let Some(sess) = self.active_session_mut() {
-                                sess.messages.push(ChatMessage::system(
-                                    "[DIRECTIVE]: Tool execution completed. Review the gathered data above, synthesize the facts, and formulate your comprehensive answer to the user now."
-                                ));
-                                sess.updated_at = chrono::Utc::now();
-                            }
-                            self.save_active_session();
-                            self.live_content.clear();
-                            self.live_thinking.clear();
-                            self.start_generation();
-                            return;
-                        }
-
-                        let final_content = if trimmed.is_empty() {
-                            if let Some(th) = &thinking {
-                                let th_trim = th.trim();
-                                if !th_trim.is_empty() {
-                                    format!(
-                                        "{}\n\n*(Rendered from model reasoning trace)*",
-                                        th_trim
-                                    )
-                                } else {
-                                    "*(Model returned an empty response. Try rewording or regenerating.)*".to_string()
-                                }
-                            } else {
-                                "*(Model returned an empty response. Try rewording or regenerating.)*".to_string()
-                            }
-                        } else {
-                            content
-                        };
-
-                        if let Some(sess) = self.active_session_mut() {
-                            sess.messages
-                                .push(ChatMessage::assistant(&final_content, thinking));
-                            sess.updated_at = chrono::Utc::now();
-                        }
-                        self.save_active_session();
-                        self.status_message = "Ready".to_string();
-                    }
-
-                    self.live_content.clear();
-                    self.live_thinking.clear();
+                    self.status_message = format!("Error: {}", err);
+                    finish_stream = true;
+                }
+                AgentEvent::Cancelled => {
+                    self.status_message = "Cancelled".to_string();
+                    finish_stream = true;
+                }
+                AgentEvent::Done => {
+                    self.status_message = "Ready".to_string();
+                    finish_stream = true;
                 }
             }
         }
-    }
 
-    pub fn execute_pending_tools(&mut self) {
-        // If any tool is currently running, wait for it to complete
-        let running_count = self
-            .pending_tool_calls
-            .iter()
-            .filter(|t| t.status == ToolStatus::Running)
-            .count();
-        if running_count > 0 {
-            return;
-        }
-
-        // Find pending tools
-        let pending_indices: Vec<usize> = self
-            .pending_tool_calls
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| t.status == ToolStatus::Pending)
-            .map(|(i, _)| i)
-            .collect();
-
-        if pending_indices.is_empty() {
-            // All tools in this turn are done
-            self.tool_rx = None;
-            self.tool_tx = None;
+        if finish_stream {
+            self.is_generating = false;
+            self.agent_rx = None;
+            self.live_content.clear();
+            self.live_thinking.clear();
+            self.live_tool_draft.clear();
             self.pending_tool_calls.clear();
-            self.empty_recovery_count = 0;
-            self.start_generation();
-            return;
-        }
-
-        // Determine next batch:
-        // Contiguous read-only tools can run concurrently.
-        // Mutating tools execute strictly solo.
-        let first_idx = pending_indices[0];
-        let first_is_ro = is_read_only_tool(&self.pending_tool_calls[first_idx].name);
-
-        let batch_indices: Vec<usize> = if first_is_ro {
-            let mut indices = Vec::new();
-            for &idx in &pending_indices {
-                if is_read_only_tool(&self.pending_tool_calls[idx].name) {
-                    indices.push(idx);
-                } else {
-                    break;
-                }
-            }
-            indices
-        } else {
-            vec![first_idx]
-        };
-
-        if self.tool_rx.is_none() || self.tool_tx.is_none() {
-            let (tx, rx) = unbounded_channel();
-            self.tool_rx = Some(rx);
-            self.tool_tx = Some(tx);
-        }
-
-        let tx = self.tool_tx.as_ref().unwrap().clone();
-        let handle = self.tokio_handle.clone();
-        self.show_process_panel = true;
-
-        if batch_indices.len() > 1 {
-            self.status_message = format!("Running {} tools in parallel...", batch_indices.len());
-        } else if let Some(&idx) = batch_indices.first() {
-            self.status_message = format!("Running tool: {}...", self.pending_tool_calls[idx].name);
-        }
-
-        for &idx in &batch_indices {
-            let tool = &mut self.pending_tool_calls[idx];
-            tool.status = ToolStatus::Running;
-            let tool_id = tool.id.clone();
-            let name = tool.name.clone();
-            let args_str = tool.arguments.clone();
-
-            // Update status in session messages as well
-            if let Some(sess) = self.active_session_mut() {
-                if let Some(last_msg) = sess.messages.last_mut() {
-                    if let Some(tc) = last_msg.tool_calls.iter_mut().find(|t| t.id == tool_id) {
-                        tc.status = ToolStatus::Running;
-                    }
-                }
-            }
-
-            let task_tx = tx.clone();
-            handle.spawn(async move {
-                let (ok, output) = execute_tool(&name, &args_str).await;
-                let _ = task_tx.send((tool_id, name, ok, output));
-            });
         }
     }
 
-    pub fn on_tool_completed(
+    pub fn on_manual_tool_completed(
         &mut self,
         tool_id: String,
         tool_name: String,
@@ -1373,116 +1319,25 @@ impl SiloApp {
         output: String,
     ) {
         self.process_logs
-            .push(format!("[Tool {}]:\n{}", tool_name, output));
-
-        let effective_output = if let Some(sess) = self.active_session() {
-            mask_output_data(&output, &sess.context_config)
+            .push(format!("[Tool {}]:
+{}", tool_name, output));
+        let masked_output = if let Some(sess) = self.active_session() {
+            crate::runtime_env::mask_output_data(&output, &sess.context_config)
         } else {
-            output.clone()
+            output
         };
 
-        if let Some(tc) = self.pending_tool_calls.iter_mut().find(|t| t.id == tool_id) {
-            tc.status = if ok {
-                ToolStatus::Success
-            } else {
-                ToolStatus::Failed
-            };
-            tc.output = Some(effective_output.clone());
-        }
-
-                if ok && (tool_name == "web_search" || tool_name == "arxiv_search" || tool_name == "search") {
-            crate::engine::auto_ingest_search_results(&output);
-        } else if ok && (tool_name == "fetch_page" || tool_name == "fetch") {
-            let raw_args = self.pending_tool_calls.iter().find(|t| t.id == tool_id).map(|t| t.arguments.as_str()).unwrap_or("");
-            crate::engine::auto_ingest_page_fetch(raw_args, &output);
-        }
-
-        let board_summary = if self.is_deep_active {
-            crate::engine::get_global_board_summary()
-        } else {
-            String::new()
-        };
-        let suffix = if !board_summary.is_empty() {
-            format!("\n\n{}", board_summary)
-        } else {
-            String::new()
-        };
-
-        let instruction = if tool_name == "arxiv_search" || tool_name == "arxiv" {
-            if self.is_deep_active && self.deep_fetch_count < MAX_DEEP_FETCHES {
-                format!("Results:\n{}\n\n[DEEP RESEARCH GUIDANCE]: Verified arXiv abstracts retrieved. Extract methodology, findings, and metrics into `record_finding` and update your agenda via `scratchpad`. If you need to verify math or compute formulas, call `execute_python`. If you need industry telemetry or blog sources, call `web_search` or `fetch_page`. You have {} research steps remaining.{}", effective_output, MAX_DEEP_FETCHES - self.deep_fetch_count, suffix)
-            } else {
-                format!(
-                    "Results:\n{}\n\n[INSTRUCTION]: Synthesize your final answer now.{}",
-                    effective_output, suffix
-                )
-            }
-        } else if tool_name == "web_search" || tool_name == "search" {
-            if self.is_deep_active && self.deep_fetch_count < MAX_DEEP_FETCHES {
-                format!("Results:\n{}\n\n[DEEP RESEARCH GUIDANCE]: Review these results. Select key URLs and call `fetch_page(url)` to read primary documents, or record facts via `record_finding` and update your checklist via `scratchpad`. Search for opposing views or patch analyses. You have {} page reads remaining.{}", effective_output, MAX_DEEP_FETCHES - self.deep_fetch_count, suffix)
-            } else {
-                format!(
-                    "Results:\n{}\n\n[INSTRUCTION]: Synthesize your final answer now.{}",
-                    effective_output, suffix
-                )
-            }
-        } else if tool_name == "fetch_arxiv_paper" || tool_name == "fetch_arxiv" || tool_name == "arxiv_paper" {
-            self.deep_fetch_count += 1;
-            if self.is_deep_active && self.deep_fetch_count < MAX_DEEP_FETCHES {
-                format!("Full arXiv Paper Ingestion:\n{}\n\n[DEEP RESEARCH GUIDANCE]: Academic paper ingested into RAG [{}/{}]. Review the extracted theorems/mechanisms above, record specific claims via `record_finding`, or investigate contradictions. You have {} page reads remaining.{}", effective_output, self.deep_fetch_count, MAX_DEEP_FETCHES, MAX_DEEP_FETCHES.saturating_sub(self.deep_fetch_count), suffix)
-            } else {
-                format!("Full arXiv Paper Ingestion:\n{}\n\n[INSTRUCTION]: Paper read [{}/{}]. Synthesize your final comprehensive dossier using the accumulated research board.{}", effective_output, self.deep_fetch_count, MAX_DEEP_FETCHES, suffix)
-            }
-        } else if tool_name == "fetch_page" || tool_name == "fetch" {
-            self.deep_fetch_count += 1;
-            if self.is_deep_active && self.deep_fetch_count < MAX_DEEP_FETCHES {
-                format!("Page Markdown:\n{}\n\n[DEEP RESEARCH GUIDANCE]: Source read [{}/{}]. If additional pages or searches are needed to complete the research, proceed. If sufficient evidence has been gathered, produce the final comprehensive dossier.", effective_output, self.deep_fetch_count, MAX_DEEP_FETCHES)
-            } else if self.is_deep_active {
-                let evidence = crate::engine::get_global_evidence_dossier();
-                let evidence_block = if !evidence.is_empty() {
-                    format!("\n\n[RESEARCH BOARD DOSSIER]:\n{}", evidence)
-                } else {
-                    String::new()
-                };
-                format!("Page Markdown:\n{}\n\n[DEEP RESEARCH COMPLETED]: Maximum research quota reached ({}/{}). All necessary empirical evidence has been gathered into memory. Do NOT call any more tools and do NOT announce future searches. Synthesize and write the exhaustive, definitive final technical research dossier now, complete with findings, comparisons, exact metrics, and strategic conclusions.{}{}", effective_output, self.deep_fetch_count, MAX_DEEP_FETCHES, suffix, evidence_block)
-            } else {
-                format!("Page Markdown:\n{}\n\n[INSTRUCTION]: Now synthesize your final comprehensive dossier.", effective_output)
-            }
-        } else if tool_name == "execute_python" || tool_name == "python" {
-            if self.is_deep_active {
-                format!("Python Execution Result:\n{}\n\n[DEEP RESEARCH GUIDANCE]: Computation complete. Incorporate these exact numbers into your analysis. If additional searches or pages are needed, proceed; otherwise, synthesize your comprehensive dossier.", effective_output)
-            } else {
-                format!("Python Execution Result:\n{}\n\n[INSTRUCTION]: Use this exact numerical result to formulate your final response to the user.", effective_output)
-            }
-        } else if tool_name == "scratchpad" || tool_name == "notes" || tool_name == "memo" {
-            if self.is_deep_active {
-                format!("Scratchpad Content:\n{}\n\n[RESEARCH AGENDA UPDATED]: Your research plan is preserved and 100% immune to context compaction. Proceed to your next planned search, fetch, or verification step.{}", effective_output, suffix)
-            } else {
-                format!("Scratchpad Content:\n{}\n\n[WORKING MEMORY UPDATED]: Your scratchpad is preserved and 100% immune to context compaction. Continue your plan or proceed to the next step.{}", effective_output, suffix)
-            }
-        } else if tool_name == "read_file" || tool_name == "read" {
-            format!("File Content:\n{}\n\n[WORKING MEMORY & CODE PROTOCOL]: If this file contains critical types, function signatures, or line numbers you will reference later, log them into working memory via `scratchpad(action=\"append\", content=\"...\")` now so they remain available if context compacts. Proceed with the next step.{}", effective_output, suffix)
-        } else if tool_name == "search_files" || tool_name == "search_code" || tool_name == "grep" {
-            format!("Search Results:\n{}\n\n[CODE NAVIGATION]: Exact match locations found. Inspect relevant regions with `read_file(path, start_line, end_line)` or record essential paths in scratchpad.{}", effective_output, suffix)
-        } else if tool_name == "list_dir" || tool_name == "ls" {
-            format!("Directory Listing:\n{}\n\n[NAVIGATION]: Directory structure mapped. Use `search_files` or `read_file` to inspect target modules.{}", effective_output, suffix)
-        } else if tool_name == "write_file" || tool_name == "edit_file" || tool_name == "patch" {
-            format!("File Modification Status:\n{}\n\n[CODE INTEGRITY CHECK]: Changes written to disk. Immediately verify syntax and compilation by running `run_command(cmd=\"cargo check\")` or running tests before proceeding.{}", effective_output, suffix)
-        } else if tool_name == "run_command" || tool_name == "cmd" || tool_name == "bash" {
-            format!("Command Execution Result:\n{}\n\n[EXECUTION INSPECTION]: Review compiler/command output above. If errors exist, address them surgically. If clean, proceed with the task.{}", effective_output, suffix)
-        } else if tool_name == "run_skill" || tool_name == "skill" {
-            format!(
-                "Skill Execution Output:\n{}\n\n[SKILL GUIDANCE]: Skill script finished execution. Review the output above. If additional skill scripts or tools are needed, invoke them. Otherwise, formulate your final response to the user.",
-                effective_output
-            )
-        } else {
-            format!("Command Execution Result:\n{}\n\n[INSTRUCTION]: Inspect stdout/stderr. Proceed with the task.", effective_output)
-        };
+        let mut fetch_count = 0;
+        let instruction = crate::engine::format_tool_instruction(
+            &tool_name,
+            &masked_output,
+            self.is_deep_active,
+            &mut fetch_count,
+            8,
+        );
 
         if let Some(sess) = self.active_session_mut() {
-            // Find the assistant message that requested this tool
-            let mut target_asst_idx = None;
-            for (idx, msg) in sess.messages.iter_mut().enumerate().rev() {
+            for msg in sess.messages.iter_mut().rev() {
                 if msg.role == MessageRole::Assistant {
                     if let Some(tc) = msg.tool_calls.iter_mut().find(|t| t.id == tool_id) {
                         tc.status = if ok {
@@ -1490,42 +1345,20 @@ impl SiloApp {
                         } else {
                             ToolStatus::Failed
                         };
-                        tc.output = Some(effective_output.clone());
-                        target_asst_idx = Some(idx);
+                        tc.output = Some(masked_output.clone());
                         break;
                     }
                 }
             }
-
-            if let Some(asst_idx) = target_asst_idx {
-                let tool_order: Vec<String> = sess.messages[asst_idx]
-                    .tool_calls
-                    .iter()
-                    .map(|tc| tc.id.clone())
-                    .collect();
-
-                sess.messages.push(ChatMessage::tool(instruction, &tool_id));
-
-                // Sort trailing tool messages right after this assistant message
-                // so they strictly preserve the declared tool_calls order for API compliance
-                let start_idx = asst_idx + 1;
-                let end_idx = sess.messages.len();
-                if start_idx < end_idx {
-                    sess.messages[start_idx..end_idx].sort_by_key(|m| {
-                        m.tool_call_id
-                            .as_ref()
-                            .and_then(|id| tool_order.iter().position(|x| x == id))
-                            .unwrap_or(usize::MAX)
-                    });
-                }
-            } else {
-                sess.messages.push(ChatMessage::tool(instruction, &tool_id));
-            }
+            sess.messages.push(ChatMessage::tool(instruction, &tool_id));
+            sess.updated_at = chrono::Utc::now();
         }
-        self.save_active_session();
 
-        // Advance to next tool batch or complete generation
-        self.execute_pending_tools();
+        self.tool_rx = None;
+        self.tool_tx = None;
+        self.pending_tool_calls.clear();
+        self.save_active_session();
+        self.start_generation();
     }
 }
 
@@ -1609,7 +1442,11 @@ fn summarize_tool_call(tc: &ToolCallRecord) -> (String, String) {
                 }
             }
             "web_search" | "arxiv_search" | "arxiv" => {
-                if let Some(q) = v.get("query").or_else(|| v.get("q")).and_then(|s| s.as_str()) {
+                if let Some(q) = v
+                    .get("query")
+                    .or_else(|| v.get("q"))
+                    .and_then(|s| s.as_str())
+                {
                     detail = format!("\"{}\"", q);
                 }
             }
@@ -1626,8 +1463,13 @@ fn summarize_tool_call(tc: &ToolCallRecord) -> (String, String) {
             "execute_python" | "python" => {
                 if let Some(c) = v.get("code").and_then(|s| s.as_str()) {
                     let first_line = c.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-                    if first_line.len() > 60 {
-                        detail = format!("{}...", &first_line[..57]);
+                    let end_pos = first_line
+                        .char_indices()
+                        .nth(57)
+                        .map(|(i, _)| i)
+                        .unwrap_or(first_line.len());
+                    if first_line.len() > end_pos {
+                        detail = format!("{}...", &first_line[..end_pos]);
                     } else if !first_line.is_empty() {
                         detail = first_line.to_string();
                     } else {
@@ -1637,8 +1479,9 @@ fn summarize_tool_call(tc: &ToolCallRecord) -> (String, String) {
             }
             "run_command" => {
                 if let Some(c) = v.get("cmd").and_then(|s| s.as_str()) {
-                    if c.len() > 60 {
-                        detail = format!("{}...", &c[..57]);
+                    let end_pos = c.char_indices().nth(57).map(|(i, _)| i).unwrap_or(c.len());
+                    if c.len() > end_pos {
+                        detail = format!("{}...", &c[..end_pos]);
                     } else {
                         detail = c.to_string();
                     }
@@ -1666,7 +1509,7 @@ fn summarize_tool_call(tc: &ToolCallRecord) -> (String, String) {
 
 impl eframe::App for SiloApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.handle_stream_events();
+        self.handle_agent_events();
 
         // 0. LOCK SCREEN IF VAULT IS LOCKED
         if !self.vault_unlocked {
@@ -1749,7 +1592,8 @@ impl eframe::App for SiloApp {
                                         if self.api_key.is_empty() {
                                             if let Some(key) = &self.session_manager.vault_key {
                                                 if let Ok(dec) = key.decrypt(enc_bytes) {
-                                                    self.api_key = String::from_utf8_lossy(&dec).to_string();
+                                                    self.api_key =
+                                                        String::from_utf8_lossy(&dec).to_string();
                                                 }
                                             }
                                         }
@@ -1825,7 +1669,7 @@ impl eframe::App for SiloApp {
                 }
             }
             for (tool_id, tool_name, ok, output) in completed {
-                self.on_tool_completed(tool_id, tool_name, ok, output);
+                self.on_manual_tool_completed(tool_id, tool_name, ok, output);
             }
         }
 
@@ -2283,7 +2127,8 @@ impl eframe::App for SiloApp {
                         ui.add_space(2.0);
 
                         let is_settings_open = self.show_settings_modal;
-                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(side_w, 32.0), egui::Sense::click());
+                        let (rect, resp) =
+                            ui.allocate_exact_size(Vec2::new(side_w, 32.0), egui::Sense::click());
                         let is_hov = resp.hovered();
 
                         let bg_color = if is_settings_open {
@@ -2424,22 +2269,33 @@ impl eframe::App for SiloApp {
                                         };
 
                                         let painter = ui.painter();
-                                        painter.rect(rect, Rounding::same(6.0), bg_color, border_stroke);
+                                        painter.rect(
+                                            rect,
+                                            Rounding::same(6.0),
+                                            bg_color,
+                                            border_stroke,
+                                        );
 
                                         let icon = "◇";
 
                                         // Draw icon
-                                        let icon_pos = Pos2::new(rect.left() + 9.0, rect.center().y - 6.0);
+                                        let icon_pos =
+                                            Pos2::new(rect.left() + 9.0, rect.center().y - 6.0);
                                         painter.text(
                                             icon_pos,
                                             egui::Align2::LEFT_CENTER,
                                             icon,
                                             egui::FontId::new(11.0, egui::FontFamily::Proportional),
-                                            if is_active { Color32::from_rgb(96, 165, 250) } else { Color32::from_rgb(100, 116, 139) },
+                                            if is_active {
+                                                Color32::from_rgb(96, 165, 250)
+                                            } else {
+                                                Color32::from_rgb(100, 116, 139)
+                                            },
                                         );
 
                                         // Title text with strict boundary
-                                        let text_pos = Pos2::new(rect.left() + 26.0, rect.center().y);
+                                        let text_pos =
+                                            Pos2::new(rect.left() + 26.0, rect.center().y);
                                         let text_color = if is_active {
                                             Color32::from_rgb(248, 250, 252)
                                         } else if is_hovered {
@@ -2448,18 +2304,20 @@ impl eframe::App for SiloApp {
                                             Color32::from_rgb(148, 163, 184)
                                         };
 
-                                        let max_title_chars = ((total_w - 56.0) / 7.2).max(10.0) as usize;
-                                        let title_text = if sess.title.chars().count() > max_title_chars {
-                                            format!(
-                                                "{}...",
-                                                sess.title
-                                                    .chars()
-                                                    .take(max_title_chars.saturating_sub(2))
-                                                    .collect::<String>()
-                                            )
-                                        } else {
-                                            sess.title.clone()
-                                        };
+                                        let max_title_chars =
+                                            ((total_w - 56.0) / 7.2).max(10.0) as usize;
+                                        let title_text =
+                                            if sess.title.chars().count() > max_title_chars {
+                                                format!(
+                                                    "{}...",
+                                                    sess.title
+                                                        .chars()
+                                                        .take(max_title_chars.saturating_sub(2))
+                                                        .collect::<String>()
+                                                )
+                                            } else {
+                                                sess.title.clone()
+                                            };
 
                                         painter.text(
                                             text_pos,
@@ -2489,7 +2347,10 @@ impl eframe::App for SiloApp {
                                                 del_rect.center(),
                                                 egui::Align2::CENTER_CENTER,
                                                 "×",
-                                                egui::FontId::new(10.0, egui::FontFamily::Proportional),
+                                                egui::FontId::new(
+                                                    10.0,
+                                                    egui::FontFamily::Proportional,
+                                                ),
                                                 Color32::from_rgb(248, 113, 113),
                                             );
                                         } else if is_hovered {
@@ -2497,7 +2358,10 @@ impl eframe::App for SiloApp {
                                                 del_rect.center(),
                                                 egui::Align2::CENTER_CENTER,
                                                 "×",
-                                                egui::FontId::new(10.0, egui::FontFamily::Proportional),
+                                                egui::FontId::new(
+                                                    10.0,
+                                                    egui::FontFamily::Proportional,
+                                                ),
                                                 Color32::from_rgb(148, 163, 184),
                                             );
                                         }
@@ -3306,7 +3170,11 @@ impl eframe::App for SiloApp {
             });
 
         // 6. UNIFIED SETTINGS MODAL (Master-detail dialog)
-        if self.show_settings_modal || self.show_server_modal || self.show_context_settings || self.show_vault_modal {
+        if self.show_settings_modal
+            || self.show_server_modal
+            || self.show_context_settings
+            || self.show_vault_modal
+        {
             if self.show_server_modal {
                 self.settings_tab = SettingsTab::Server;
                 self.show_server_modal = false;
@@ -3326,7 +3194,10 @@ impl eframe::App for SiloApp {
             let mut close_clicked = false;
 
             let screen = ctx.screen_rect();
-            let initial_pos = Pos2::new((screen.center().x - 380.0).max(20.0), (screen.center().y - 280.0).max(20.0));
+            let initial_pos = Pos2::new(
+                (screen.center().x - 380.0).max(20.0),
+                (screen.center().y - 280.0).max(20.0),
+            );
 
             egui::Window::new("Settings")
                 .id(egui::Id::new("silo_unified_settings_window"))
