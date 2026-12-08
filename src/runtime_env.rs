@@ -183,6 +183,8 @@ pub fn build_configured_system_prompt(config: &ContextConfig) -> String {
             directives.push("- `read_file(path, start_line, end_line)`: Read file contents with 1-based line numbers. ALWAYS specify `start_line` and `end_line` when inspecting specific functions or ranges (e.g. 275-315) to preserve context.".to_string());
             directives.push("- `search_files(pattern, path)`: Recursively search for functions, types, symbols, or text across files. Returns exact file paths and line numbers so you can immediately inspect with `read_file`.".to_string());
             directives.push("- `write_file(path, content)`: Directly write or overwrite code, configs, or documents to disk with exact content. Automatically creates parent directories.".to_string());
+            directives.push("- `edit_file(path, target, replacement)`: Surgically replace an exact unique target string in an existing file with replacement text. Always prefer this over rewriting entire large files with `write_file`.".to_string());
+            directives.push("- `scratchpad(action, content)`: In-RAM volatile session notepad for tracking plans, checklists, hypotheses, and intermediate calculations during complex coding tasks. Actions: 'read', 'append', 'set', 'clear'.".to_string());
             directives.push("- `list_dir(path, depth)`: List files and subdirectories with sizes to understand project structure.".to_string());
             directives.push("- `execute_python(code)`: Run Python scripts for deterministic mathematical calculations, data processing, cryptographic hashing, or simulations.".to_string());
             directives.push("- `run_command(cmd, cwd)`: Run shell commands (e.g. `cargo check`, `cargo test`, `git status`) to inspect compiler diagnostics, test builds, or check local environments.".to_string());
@@ -194,8 +196,12 @@ pub fn build_configured_system_prompt(config: &ContextConfig) -> String {
                 "- `arxiv_search(query, limit)`: Search peer-reviewed and preprint scientific papers on arXiv (Computer Science, AI, Cryptography, Math, Systems, Security). Returns titles, authors, dates, and full abstracts."
                     .to_string(),
             );
+            directives.push(
+                "- `fetch_arxiv_paper(paper_id, query)`: Fetch and ingest the full technical paper text from arXiv into the RAG Research Board. Performs in-memory BM25 chunk ranking to extract relevant theorems, algorithms, or sections. Accepts paper ID (e.g. '2401.03185') or URL."
+                    .to_string(),
+            );
             directives
-                .push("- `fetch_page(url)`: Read webpage or paper markdown content.".to_string());
+                .push("- `fetch_page(url, query)`: Read webpage or paper markdown content. When 'query' is provided, performs deterministic in-memory BM25 chunk ranking (RAG) and returns top relevant chunks.".to_string());
 
             let installed_skills = crate::engine::skills::list_installed_skills();
             if !installed_skills.is_empty() {
@@ -205,6 +211,13 @@ pub fn build_configured_system_prompt(config: &ContextConfig) -> String {
                 }
                 directives.push("- ATTACHMENT IN-MEMORY BUFFER: Any attached images or payloads are securely held in volatile RAM under the virtual alias 'photo.png'. They are NOT stored as physical plaintext files in the workspace or TEMP directory. If an installed skill requires an image or file path, pass 'photo.png' as the argument. Silo's memory bridge will stream the in-RAM buffer directly into the skill process.".to_string());
             }
+
+            directives.push("6. WORKING MEMORY & AUTO-REFLECTION PROTOCOL:".to_string());
+            directives.push("- Context is precious and finite. Past tool outputs may be compacted to conserve active token budget.".to_string());
+            directives.push("- The `scratchpad` is 100% immune to context compaction and is always retained in full fidelity.".to_string());
+            directives.push("- NEVER rely on conversation history to remember exact line numbers, types, or function signatures. Commit them immediately to working memory using `scratchpad(action='append', content='...')` upon inspecting code.".to_string());
+            directives.push("- For multi-step tasks (both code refactoring and deep research investigations), write a numbered checklist or research agenda to `scratchpad` on Step 1, then update/check off items as you complete them.".to_string());
+            directives.push("- After modifying files with `edit_file` or `write_file`, ALWAYS run `run_command` with compiler checks (e.g. `cargo check` or `cargo test`) to verify changes before concluding.".to_string());
         } else {
             directives.push("4. PURE TEXT / REASONING MODE: Tools are disabled for this session. Provide complete, self-contained answers directly without invoking tool tags.".to_string());
         }

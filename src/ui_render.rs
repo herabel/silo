@@ -441,7 +441,7 @@ pub fn render_message_content(ui: &mut egui::Ui, text: &str) -> Option<(String, 
 
                                     Frame::none()
                                         .fill(Color32::from_rgb(14, 18, 26))
-                                        .stroke(Stroke::new(1.0, Color32::from_rgb(42, 54, 76)))
+                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 54, 76)))
                                         .rounding(Rounding::same(8.0))
                                         .inner_margin(Margin::same(10.0))
                                         .show(ui, |ui| {
@@ -598,7 +598,7 @@ pub fn render_message_content(ui: &mut egui::Ui, text: &str) -> Option<(String, 
                     // Outer dark container
                     Frame::none()
                         .fill(Color32::from_rgb(14, 16, 22))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(42, 48, 64)))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 48, 64)))
                         .rounding(Rounding::same(6.0))
                         .inner_margin(Margin::same(0.0))
                         .show(ui, |ui| {
@@ -633,7 +633,7 @@ pub fn render_message_content(ui: &mut egui::Ui, text: &str) -> Option<(String, 
                                                     )
                                                     .fill(Color32::from_rgb(32, 38, 52))
                                                     .stroke(Stroke::new(
-                                                        1.0,
+                                                        1.0_f32,
                                                         Color32::from_rgb(50, 60, 80),
                                                     ))
                                                     .rounding(Rounding::same(4.0)),
@@ -669,7 +669,7 @@ pub fn render_message_content(ui: &mut egui::Ui, text: &str) -> Option<(String, 
                                                         )
                                                         .fill(Color32::from_rgb(20, 36, 28))
                                                         .stroke(Stroke::new(
-                                                            1.0,
+                                                            1.0_f32,
                                                             Color32::from_rgb(34, 197, 94),
                                                         ))
                                                         .rounding(Rounding::same(4.0)),
@@ -759,7 +759,7 @@ pub fn render_welcome_hero(
         // Status badge
         Frame::none()
             .fill(Color32::from_rgb(16, 21, 30))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(45, 60, 85)))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 60, 85)))
             .rounding(Rounding::same(20.0))
             .shadow(egui::epaint::Shadow {
                 offset: egui::vec2(0.0, 1.5),
@@ -841,7 +841,7 @@ pub fn render_welcome_hero(
                 col.push_id(idx, |ui| {
                     Frame::none()
                         .fill(Color32::from_rgb(17, 21, 30))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(32, 40, 58)))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(32, 40, 58)))
                         .rounding(Rounding::same(8.0))
                         .shadow(egui::epaint::Shadow {
                             offset: egui::vec2(0.0, 2.0),
@@ -871,7 +871,7 @@ pub fn render_welcome_hero(
                                         .color(Color32::from_rgb(220, 230, 255)),
                                 )
                                 .fill(Color32::from_rgb(26, 32, 48))
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(45, 58, 85)))
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 58, 85)))
                                 .rounding(Rounding::same(5.0)),
                             );
 
