@@ -204,6 +204,16 @@ pub fn get_global_board_summary() -> String {
     String::new()
 }
 
+pub fn snapshot_global_research_board() -> Option<ResearchBoard> {
+    ACTIVE_RESEARCH_BOARD.read().ok().and_then(|l| l.clone())
+}
+
+pub fn restore_global_research_board(board: Option<ResearchBoard>) {
+    if let Ok(mut lock) = ACTIVE_RESEARCH_BOARD.write() {
+        *lock = board;
+    }
+}
+
 pub fn get_global_evidence_dossier() -> String {
     if let Ok(lock) = ACTIVE_RESEARCH_BOARD.read() {
         if let Some(ref board) = *lock {

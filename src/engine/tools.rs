@@ -21,6 +21,13 @@ pub fn clear_active_scratchpad() {
     }
 }
 
+/// Replace active in-RAM scratchpad with a session's saved state.
+pub fn set_active_scratchpad(content: &str) {
+    if let Ok(mut b) = ACTIVE_SCRATCHPAD.write() {
+        *b = content.to_string();
+    }
+}
+
 pub async fn run_scratchpad(action: &str, content: &str) -> (bool, String) {
     let mut buf = ACTIVE_SCRATCHPAD
         .write()
