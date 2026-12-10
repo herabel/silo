@@ -3,6 +3,7 @@ use crate::engine::{
 };
 use crate::runtime_env::mask_output_data;
 use crate::session::{ChatMessage, ContextConfig, MessageRole, ToolCallRecord, ToolStatus};
+use std::collections::HashMap;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use tokio_util::sync::CancellationToken;
 
@@ -250,6 +251,8 @@ pub async fn run_agent_loop(
     cancel_token: CancellationToken,
 ) {
     let mut fetch_count = 0usize;
+    let mut call_counts: HashMap<(String, String), usize> = HashMap::new();
+    let mut failed_counts: HashMap<(String, String), usize> = HashMap::new();
     let mut step = 0usize;
     let mut empty_recovery_count = 0usize;
 
@@ -608,6 +611,18 @@ pub async fn run_agent_loop(
                 }
                 for handle in handles {
                     if let Ok((id, name, args, ok, out)) = handle.await {
+                        let key = (name.clone(), args.trim().to_string());
+                        let total = call_counts.entry(key.clone()).or_insert(0);
+                        *total += 1;
+                        let fails = if !ok {
+                            let f = failed_counts.entry(key).or_insert(0);
+                            *f += 1;
+                            *f
+                        } else {
+                            0
+                        };
+                        let loop_hit = fails >= 2 || *total >= 3;
+
                         let (masked_output, tool_msg) = process_tool_outcome(
                             id.clone(),
                             name.clone(),
@@ -620,17 +635,44 @@ pub async fn run_agent_loop(
                         messages.push(tool_msg.clone());
                         let _ = tx.send(AgentEvent::ToolCompleted {
                             tool_id: id,
-                            tool_name: name,
+                            tool_name: name.clone(),
                             ok,
                             raw_output: out,
                             masked_output,
                             tool_message: tool_msg,
                         });
+                        if loop_hit {
+                            let _ = tx.send(AgentEvent::Notice(format!(
+                                "[Loop Detector]: Repeated {} call ({} total, {} failed) detected.",
+                                name, total, fails
+                            )));
+                            let loop_msg = ChatMessage::system(&format!(
+                                "[LOOP DETECTED]: You have invoked `{}` with identical arguments multiple times ({} total, {} failed). Stop retrying the exact same call. Pivot to a different approach, inspect a different source, or answer directly from what you already know.",
+                                name, total, fails
+                            ));
+                            messages.push(loop_msg.clone());
+                            let _ = tx.send(AgentEvent::EvidenceBoardInjected {
+                                chars: loop_msg.content.len(),
+                                system_message: loop_msg,
+                            });
+                        }
                     }
                 }
             } else {
                 let tc = batch[0];
                 let (ok, out) = execute_tool(&tc.name, &tc.arguments).await;
+                let key = (tc.name.clone(), tc.arguments.trim().to_string());
+                let total = call_counts.entry(key.clone()).or_insert(0);
+                *total += 1;
+                let fails = if !ok {
+                    let f = failed_counts.entry(key).or_insert(0);
+                    *f += 1;
+                    *f
+                } else {
+                    0
+                };
+                let loop_hit = fails >= 2 || *total >= 3;
+
                 let (masked_output, tool_msg) = process_tool_outcome(
                     tc.id.clone(),
                     tc.name.clone(),
@@ -649,6 +691,21 @@ pub async fn run_agent_loop(
                     masked_output,
                     tool_message: tool_msg,
                 });
+                if loop_hit {
+                    let _ = tx.send(AgentEvent::Notice(format!(
+                        "[Loop Detector]: Repeated {} call ({} total, {} failed) detected.",
+                        tc.name, total, fails
+                    )));
+                    let loop_msg = ChatMessage::system(&format!(
+                        "[LOOP DETECTED]: You have invoked `{}` with identical arguments multiple times ({} total, {} failed). Stop retrying the exact same call. Pivot to a different approach, inspect a different source, or answer directly from what you already know.",
+                        tc.name, total, fails
+                    ));
+                    messages.push(loop_msg.clone());
+                    let _ = tx.send(AgentEvent::EvidenceBoardInjected {
+                        chars: loop_msg.content.len(),
+                        system_message: loop_msg,
+                    });
+                }
             }
         }
     }
