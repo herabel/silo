@@ -1640,6 +1640,47 @@ pub async fn run_web_search(raw_query: &str, limit: usize) -> (bool, String) {
         }
     }
 
+    // 1.5. Optional local/self-hosted SearXNG instance (if SILO_SEARXNG_URL is configured)
+    if let Ok(searx_base) = std::env::var("SILO_SEARXNG_URL") {
+        let searx_base = searx_base.trim().trim_end_matches('/');
+        if !searx_base.is_empty() {
+            if let Ok(client) = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(6))
+                .build()
+            {
+                let url = format!("{}/search", searx_base);
+                if let Ok(resp) = client
+                    .get(&url)
+                    .query(&[("q", query.as_str()), ("format", "json")])
+                    .send()
+                    .await
+                {
+                    if let Ok(json) = resp.json::<serde_json::Value>().await {
+                        if let Some(arr) = json.get("results").and_then(|v| v.as_array()) {
+                            let items: Vec<serde_json::Value> = arr
+                                .iter()
+                                .take(limit)
+                                .map(|r| {
+                                    serde_json::json!({
+                                        "title": r.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                                        "url": r.get("url").and_then(|v| v.as_str()).unwrap_or(""),
+                                        "snippet": r.get("content").and_then(|v| v.as_str()).unwrap_or(""),
+                                        "source": "searxng"
+                                    })
+                                })
+                                .collect();
+                            if !items.is_empty() {
+                                if let Ok(out) = serde_json::to_string_pretty(&items) {
+                                    return (true, out);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 2. Academic & Technical Literature (OpenAlex: 250M+ peer-reviewed papers & preprints - ~600-1000ms)
     if let Ok(out_alex) = native_openalex_search(&query, limit).await {
         if out_alex.starts_with('[') && out_alex.len() > 2 {
