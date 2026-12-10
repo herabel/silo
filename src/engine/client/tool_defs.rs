@@ -239,6 +239,20 @@ pub fn build_tool_definitions() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "query_research_board",
+                "description": "Searches the accumulated Research Board (all recorded findings, verified facts, and contradictions) using BM25 keyword ranking. Use this during long multi-step investigations to retrieve specific older facts without overflowing context.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Search keywords to match against recorded findings and contradictions."}
+                    },
+                    "required": ["query"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "run_skill",
                 "description": skill_desc,
                 "parameters": {

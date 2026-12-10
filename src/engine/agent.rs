@@ -211,6 +211,8 @@ pub fn format_tool_instruction(
         || tool_name == "contradiction"
     {
         format!("Research Board Update:\n{}\n\n[DEEP RESEARCH GUIDANCE]: Working memory updated. Continue investigating remaining subtopics, probe for contradictions, or synthesize the final dossier if all key areas are verified.", out)
+    } else if tool_name == "query_research_board" {
+        format!("Research Board Search Results:\n{}\n\n[DEEP RESEARCH GUIDANCE]: Retrieved matching evidence from your Research Board. Incorporate these verified facts into your analysis or synthesis.{}", out, suffix)
     } else if tool_name == "execute_python" || tool_name == "python" {
         if is_deep {
             format!("Python Execution Result:\n{}\n\n[DEEP RESEARCH GUIDANCE]: Computation complete. Record verified numbers via `record_finding` or incorporate them into your analysis.{}", out, suffix)

@@ -214,10 +214,48 @@ pub fn restore_global_research_board(board: Option<ResearchBoard>) {
     }
 }
 
+pub fn query_dossier_bm25(dossier: &str, query: &str) -> String {
+    if dossier.trim().is_empty() {
+        return "Research Board is empty.".to_string();
+    }
+    let ranked = crate::engine::bm25::rank_chunks_bm25(dossier, query, 6);
+    if ranked.is_empty() {
+        "No matching entries found in Research Board for that query.".to_string()
+    } else {
+        crate::engine::bm25::format_bm25_results(&ranked)
+    }
+}
+
+pub fn format_bounded_dossier(full: String) -> String {
+    if full.len() > 16_000 {
+        let mut end = 16_000;
+        while end > 0 && !full.is_char_boundary(end) {
+            end -= 1;
+        }
+        return format!(
+            "{}\n\n...[Evidence Board truncated at 16 KB from {} KB; use `query_research_board(query)` to retrieve specific older findings]...",
+            &full[..end],
+            full.len() / 1024
+        );
+    }
+    full
+}
+
+pub fn query_global_research_board(query: &str) -> String {
+    let dossier = match ACTIVE_RESEARCH_BOARD.read() {
+        Ok(lock) => match *lock {
+            Some(ref board) => board.full_evidence_dossier(),
+            None => return "Research Board is not initialized for this session.".to_string(),
+        },
+        Err(_) => return "Research Board lock error.".to_string(),
+    };
+    query_dossier_bm25(&dossier, query)
+}
+
 pub fn get_global_evidence_dossier() -> String {
     if let Ok(lock) = ACTIVE_RESEARCH_BOARD.read() {
         if let Some(ref board) = *lock {
-            return board.full_evidence_dossier();
+            return format_bounded_dossier(board.full_evidence_dossier());
         }
     }
     String::new()
@@ -361,6 +399,41 @@ We present practical laser fault injection against NTT polynomial multiplication
         assert!(dossier.contains("Primary Source Document Read"));
         // Check that at least 2500 chars were retained (well beyond the old 800 char limit)
         assert!(dossier.len() >= 2500);
+    }
+
+    #[test]
+    fn test_query_global_research_board_and_dossier_cap() {
+        let mut board = ResearchBoard::new("BM25 Query & Cap Test");
+        for idx in 0..20 {
+            let summary = format!(
+                "Finding {} detailed benchmark payload: {}",
+                idx,
+                "x".repeat(1200)
+            );
+            board.record_finding(
+                &format!("https://example.org/{}", idx),
+                &format!("Topic {}", idx),
+                &summary,
+                Some("benchmark"),
+                true,
+            );
+        }
+        board.record_finding(
+            "https://example.org/kyber",
+            "Post-Quantum Kyber-768",
+            "ML-KEM Kyber-768 achieves constant-time polynomial NTT arithmetic.",
+            Some("Verified 768-bit"),
+            true,
+        );
+
+        let full = board.full_evidence_dossier();
+        let hits = query_dossier_bm25(&full, "Kyber NTT constant-time");
+        assert!(hits.contains("Post-Quantum Kyber-768"));
+        assert!(hits.contains("Verified 768-bit"));
+
+        let dossier = format_bounded_dossier(full);
+        assert!(dossier.len() <= 16_500);
+        assert!(dossier.contains("query_research_board"));
     }
 }
 

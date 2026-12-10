@@ -2227,6 +2227,7 @@ pub fn is_read_only_tool(name: &str) -> bool {
             | "finding"
             | "record_contradiction"
             | "contradiction"
+            | "query_research_board"
     )
 }
 
@@ -2564,6 +2565,13 @@ pub async fn execute_tool(name: &str, raw_args: &str) -> (bool, String) {
             ("Conflict".to_string(), args_str.to_string(), "".to_string(), "".to_string(), "".to_string(), "".to_string())
         };
         (true, crate::engine::record_contradiction_to_global_board(&point, &ca, &sa, &cb, &sb, &analysis))
+    } else if lower_name == "query_research_board" {
+        let q = extract_query_arg(args_str);
+        if q.trim().is_empty() {
+            (false, "query_research_board requires a non-empty 'query' argument.".to_string())
+        } else {
+            (true, crate::engine::query_global_research_board(&q))
+        }
     } else if lower_name == "run_skill" || lower_name == "skill" {
         let (skill, script, args) = if let Ok(val) = serde_json::from_str::<serde_json::Value>(args_str) {
             let sk = val
