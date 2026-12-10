@@ -336,6 +336,10 @@ pub struct Session {
     pub is_deep_research: bool,
     #[serde(default)]
     pub routing: crate::engine::router::ConversationRouting,
+    #[serde(default)]
+    pub scratchpad: String,
+    #[serde(default)]
+    pub research_board: Option<crate::engine::ResearchBoard>,
 }
 
 impl Session {
@@ -351,6 +355,8 @@ impl Session {
             context_config: ContextConfig::default(),
             is_deep_research: false,
             routing: crate::engine::router::ConversationRouting::default(),
+            scratchpad: String::new(),
+            research_board: None,
         }
     }
 
@@ -471,13 +477,43 @@ struct SessionV2 {
     pub routing: crate::engine::router::ConversationRouting,
 }
 
+#[derive(Deserialize)]
+struct SessionV3 {
+    pub id: String,
+    pub title: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub messages: Vec<ChatMessage>,
+    pub active_model: String,
+    pub context_config: ContextConfig,
+    pub is_deep_research: bool,
+    pub routing: crate::engine::router::ConversationRouting,
+}
+
 pub fn deserialize_session_with_fallbacks(bytes: &[u8]) -> Option<Session> {
-    // 1. Try current format
+    // 1. Try current format (V4)
     if let Ok(sess) = postcard::from_bytes::<Session>(bytes) {
         return Some(sess);
     }
 
-    // 2. Try V2 (had routing, but older ContextConfig)
+    // 2. Try V3 (had ContextConfig + routing, before scratchpad + research_board)
+    if let Ok(v3) = postcard::from_bytes::<SessionV3>(bytes) {
+        return Some(Session {
+            id: v3.id,
+            title: v3.title,
+            created_at: v3.created_at,
+            updated_at: v3.updated_at,
+            messages: v3.messages,
+            active_model: v3.active_model,
+            context_config: v3.context_config,
+            is_deep_research: v3.is_deep_research,
+            routing: v3.routing,
+            scratchpad: String::new(),
+            research_board: None,
+        });
+    }
+
+    // 3. Try V2 (had routing, but older ContextConfig)
     if let Ok(v2) = postcard::from_bytes::<SessionV2>(bytes) {
         return Some(Session {
             id: v2.id,
@@ -489,10 +525,12 @@ pub fn deserialize_session_with_fallbacks(bytes: &[u8]) -> Option<Session> {
             context_config: v2.context_config.into(),
             is_deep_research: v2.is_deep_research,
             routing: v2.routing,
+            scratchpad: String::new(),
+            research_board: None,
         });
     }
 
-    // 3. Try V1 (original format before routing and context window tokens)
+    // 4. Try V1 (original format before routing and context window tokens)
     if let Ok(v1) = postcard::from_bytes::<SessionV1>(bytes) {
         return Some(Session {
             id: v1.id,
@@ -504,6 +542,8 @@ pub fn deserialize_session_with_fallbacks(bytes: &[u8]) -> Option<Session> {
             context_config: v1.context_config.into(),
             is_deep_research: v1.is_deep_research,
             routing: crate::engine::router::ConversationRouting::default(),
+            scratchpad: String::new(),
+            research_board: None,
         });
     }
 
@@ -625,5 +665,23 @@ mod tests {
         }
         println!("TOTAL: {}, LOADED: {}", total, loaded);
         assert_eq!(total, loaded);
+    }
+
+    #[test]
+    fn test_session_v3_migration_and_board_roundtrip() {
+        let mut s = Session::new("V3 Test");
+        s.scratchpad = "- [x] Verified step 1".to_string();
+        let mut board = crate::engine::ResearchBoard::new("Test Topic");
+        board.record_finding("src", "claim", "detail", None, true);
+        s.research_board = Some(board);
+
+        let bytes = postcard::to_allocvec(&s).unwrap();
+        let loaded = deserialize_session_with_fallbacks(&bytes).unwrap();
+        assert_eq!(loaded.scratchpad, "- [x] Verified step 1");
+        assert_eq!(
+            loaded.research_board.as_ref().unwrap().topic,
+            "Test Topic"
+        );
+        assert_eq!(loaded.research_board.as_ref().unwrap().findings.len(), 1);
     }
 }

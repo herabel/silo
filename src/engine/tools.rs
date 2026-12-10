@@ -21,6 +21,13 @@ pub fn clear_active_scratchpad() {
     }
 }
 
+/// Replace active in-RAM scratchpad with a session's saved state.
+pub fn set_active_scratchpad(content: &str) {
+    if let Ok(mut b) = ACTIVE_SCRATCHPAD.write() {
+        *b = content.to_string();
+    }
+}
+
 pub async fn run_scratchpad(action: &str, content: &str) -> (bool, String) {
     let mut buf = ACTIVE_SCRATCHPAD
         .write()
@@ -1633,6 +1640,47 @@ pub async fn run_web_search(raw_query: &str, limit: usize) -> (bool, String) {
         }
     }
 
+    // 1.5. Optional local/self-hosted SearXNG instance (if SILO_SEARXNG_URL is configured)
+    if let Ok(searx_base) = std::env::var("SILO_SEARXNG_URL") {
+        let searx_base = searx_base.trim().trim_end_matches('/');
+        if !searx_base.is_empty() {
+            if let Ok(client) = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(6))
+                .build()
+            {
+                let url = format!("{}/search", searx_base);
+                if let Ok(resp) = client
+                    .get(&url)
+                    .query(&[("q", query.as_str()), ("format", "json")])
+                    .send()
+                    .await
+                {
+                    if let Ok(json) = resp.json::<serde_json::Value>().await {
+                        if let Some(arr) = json.get("results").and_then(|v| v.as_array()) {
+                            let items: Vec<serde_json::Value> = arr
+                                .iter()
+                                .take(limit)
+                                .map(|r| {
+                                    serde_json::json!({
+                                        "title": r.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                                        "url": r.get("url").and_then(|v| v.as_str()).unwrap_or(""),
+                                        "snippet": r.get("content").and_then(|v| v.as_str()).unwrap_or(""),
+                                        "source": "searxng"
+                                    })
+                                })
+                                .collect();
+                            if !items.is_empty() {
+                                if let Ok(out) = serde_json::to_string_pretty(&items) {
+                                    return (true, out);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 2. Academic & Technical Literature (OpenAlex: 250M+ peer-reviewed papers & preprints - ~600-1000ms)
     if let Ok(out_alex) = native_openalex_search(&query, limit).await {
         if out_alex.starts_with('[') && out_alex.len() > 2 {
@@ -2220,6 +2268,7 @@ pub fn is_read_only_tool(name: &str) -> bool {
             | "finding"
             | "record_contradiction"
             | "contradiction"
+            | "query_research_board"
     )
 }
 
@@ -2557,6 +2606,13 @@ pub async fn execute_tool(name: &str, raw_args: &str) -> (bool, String) {
             ("Conflict".to_string(), args_str.to_string(), "".to_string(), "".to_string(), "".to_string(), "".to_string())
         };
         (true, crate::engine::record_contradiction_to_global_board(&point, &ca, &sa, &cb, &sb, &analysis))
+    } else if lower_name == "query_research_board" {
+        let q = extract_query_arg(args_str);
+        if q.trim().is_empty() {
+            (false, "query_research_board requires a non-empty 'query' argument.".to_string())
+        } else {
+            (true, crate::engine::query_global_research_board(&q))
+        }
     } else if lower_name == "run_skill" || lower_name == "skill" {
         let (skill, script, args) = if let Ok(val) = serde_json::from_str::<serde_json::Value>(args_str) {
             let sk = val

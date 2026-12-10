@@ -15,6 +15,8 @@ pub async fn run_headless(args: Vec<String>) {
     let mut url_arg: Option<String> = None;
     let mut ctx_arg: Option<usize> = None;
     let mut steps_arg: Option<usize> = None;
+    let mut effort_arg: Option<String> = None;
+    let mut out_arg: Option<String> = None;
     let mut verbose = false;
     let mut test_tools = false;
     let mut no_tools = false;
@@ -77,6 +79,18 @@ pub async fn run_headless(args: Vec<String>) {
                     i += 1;
                 }
             }
+            "--effort" => {
+                if i + 1 < args.len() {
+                    effort_arg = Some(args[i + 1].clone());
+                    i += 1;
+                }
+            }
+            "--out" | "-o" => {
+                if i + 1 < args.len() {
+                    out_arg = Some(args[i + 1].clone());
+                    i += 1;
+                }
+            }
             "--help" | "-h" => {
                 print_help();
                 return;
@@ -111,6 +125,8 @@ pub async fn run_headless(args: Vec<String>) {
             url_arg.as_deref(),
             ctx_arg,
             steps_arg,
+            effort_arg.as_deref(),
+            out_arg.as_deref(),
             verbose,
             no_tools,
         )
@@ -129,7 +145,7 @@ pub fn print_help() {
         .and_then(|n| n.to_str())
         .unwrap_or("silo");
 
-    println!("⚡ Silo — Privacy-First Local AI Workbench & Autonomous Research Agent");
+    println!("⚡ Silo v0.2.0 — Privacy-First Local AI Workbench & Autonomous Research Agent");
     println!();
     println!("USAGE:");
     println!("    {bin_basename} [OPTIONS]");
@@ -165,6 +181,8 @@ pub fn print_help() {
     );
     println!("    -s, --steps <N>           Max agent tool-iteration steps (default: 16 for deep, 8 for prompt)");
     println!("    -c, --ctx, --context <N>  Context window limit in tokens (default: 16384)");
+    println!("    --effort <LEVEL>          Reasoning effort override: off, low, high, xhigh");
+    println!("    -o, --out <FILE>          Write clean final Markdown report to FILE");
     println!("    -v, --verbose             Print real-time stream telemetry (TTFT, TPS, prompt/completion tokens)");
     println!(
         "    --no-tools                Disable tool execution (pure text generation / completion)"
@@ -192,6 +210,7 @@ pub fn print_help() {
         "    • record_finding          Encrypted Research Board ledger for facts, CVEs & numbers"
     );
     println!("    • record_contradiction    Structured conflict & dialectic matrix tracking");
+    println!("    • query_research_board    BM25 search over recorded findings, contradictions & gaps");
     println!();
     println!("EXAMPLES:");
     println!("    # 1. Launch privacy-first desktop UI (default):");
@@ -428,6 +447,8 @@ pub async fn run_agent_session(
     server_url_override: Option<&str>,
     ctx_override: Option<usize>,
     custom_steps: Option<usize>,
+    effort_override: Option<&str>,
+    out_path: Option<&str>,
     verbose: bool,
     no_tools: bool,
 ) {
@@ -503,6 +524,7 @@ pub async fn run_agent_session(
         is_deep,
         custom_steps,
     );
+    agent_cfg.reasoning_effort = effort_override.map(|s| s.to_string());
     let lower_q = query.to_lowercase();
     agent_cfg.initial_forced_tool = if lower_q.starts_with("/calc") {
         Some("execute_python".to_string())
@@ -640,7 +662,19 @@ pub async fn run_agent_session(
                     raw_output.len()
                 );
             }
-            AgentEvent::AssistantFinalMessage(_) => {
+            AgentEvent::AssistantFinalMessage(msg) => {
+                if let Some(path) = out_path {
+                    let p = std::path::Path::new(path);
+                    if let Some(parent) = p.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                    }
+                    match std::fs::write(p, &msg.content) {
+                        Ok(_) => println!("\n📄 Saved final Markdown report to: {}", path),
+                        Err(e) => eprintln!("\n⚠️ Failed to write report to {}: {}", path, e),
+                    }
+                }
                 println!("\n=== Final Response Completed ===");
             }
             AgentEvent::Error(err) => {

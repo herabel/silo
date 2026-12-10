@@ -498,7 +498,13 @@ impl SiloApp {
         }
     }
 
-    pub fn save_active_session(&self) {
+    pub fn save_active_session(&mut self) {
+        let scratch = crate::engine::get_active_scratchpad();
+        let board = crate::engine::snapshot_global_research_board();
+        if let Some(sess) = self.active_session_mut() {
+            sess.scratchpad = scratch;
+            sess.research_board = board;
+        }
         if let Some(sess) = self.active_session() {
             let _ = self.session_manager.save_session(sess);
         }
@@ -542,6 +548,8 @@ impl SiloApp {
         self.sessions.insert(0, new_sess);
         self.active_session_id = Some(id);
         self.is_deep_active = false;
+        crate::engine::set_active_scratchpad("");
+        crate::engine::restore_global_research_board(None);
         self.save_config();
         self.live_content.clear();
         self.live_thinking.clear();
@@ -552,12 +560,22 @@ impl SiloApp {
         if self.is_generating {
             self.cancel_current_generation();
         }
+        self.save_active_session();
         self.active_session_id = Some(id);
-        if let Some(sess) = self.active_session() {
-            if !sess.active_model.is_empty() {
-                self.selected_model = sess.active_model.clone();
-            }
+        let (scratch, board, model) = if let Some(sess) = self.active_session() {
+            (
+                sess.scratchpad.clone(),
+                sess.research_board.clone(),
+                sess.active_model.clone(),
+            )
+        } else {
+            (String::new(), None, String::new())
+        };
+        if !model.is_empty() {
+            self.selected_model = model;
         }
+        crate::engine::set_active_scratchpad(&scratch);
+        crate::engine::restore_global_research_board(board);
         self.is_deep_active = self.active_session().is_some_and(|s| s.is_deep_research);
         self.live_content.clear();
         self.live_thinking.clear();
@@ -1588,6 +1606,12 @@ impl eframe::App for SiloApp {
                                         }
                                     }
                                     self.vault_unlocked = true;
+                                    if let Some(sess) = self.active_session() {
+                                        let scratch = sess.scratchpad.clone();
+                                        let board = sess.research_board.clone();
+                                        crate::engine::set_active_scratchpad(&scratch);
+                                        crate::engine::restore_global_research_board(board);
+                                    }
                                     if let Some(enc_bytes) = &self.encrypted_api_key_backup {
                                         if self.api_key.is_empty() {
                                             if let Some(key) = &self.session_manager.vault_key {

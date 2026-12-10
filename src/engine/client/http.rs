@@ -91,6 +91,9 @@ pub async fn stream_completion(
     forced_tool: Option<String>,
     context_window_tokens: usize,
     max_output_tokens: usize,
+    temperature_override: Option<f32>,
+    top_p_override: Option<f32>,
+    reasoning_effort_override: Option<&str>,
     tx: UnboundedSender<StreamUpdate>,
     cancel_token: CancellationToken,
 ) {
@@ -111,11 +114,15 @@ pub async fn stream_completion(
     );
 
     let is_inkling = model.to_lowercase().contains("inkling");
-    let (temperature, top_p, reasoning_effort) = if is_inkling {
-        (1.0, 1.0, Some("low"))
+    let (default_temp, default_top_p, default_effort) = if is_inkling {
+        (1.0_f32, 1.0_f32, Some("low"))
     } else {
-        (0.3, 0.9, None)
+        (0.3_f32, 0.9_f32, None)
     };
+
+    let temperature = temperature_override.unwrap_or(default_temp);
+    let top_p = top_p_override.unwrap_or(default_top_p);
+    let reasoning_effort = reasoning_effort_override.or(default_effort);
 
     let mut body = json!({
         "model": model,
