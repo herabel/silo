@@ -65,6 +65,9 @@ pub struct AgentConfig {
     pub max_fetches: usize,
     pub enable_tools: bool,
     pub initial_forced_tool: Option<String>,
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub reasoning_effort: Option<String>,
 }
 
 impl AgentConfig {
@@ -92,6 +95,9 @@ impl AgentConfig {
             max_fetches,
             enable_tools,
             initial_forced_tool: None,
+            temperature: None,
+            top_p: None,
+            reasoning_effort: None,
         }
     }
 }
@@ -308,6 +314,9 @@ pub async fn run_agent_loop(
         let msgs_clone = messages.clone();
         let ctx_window = config.context_config.context_window_tokens;
         let max_output = config.context_config.max_output_tokens;
+        let temp_override = config.temperature;
+        let top_p_override = config.top_p;
+        let effort_override = config.reasoning_effort.clone();
         let stream_cancel = cancel_token.clone();
 
         tokio::spawn(async move {
@@ -321,6 +330,9 @@ pub async fn run_agent_loop(
                 forced_tool,
                 ctx_window,
                 max_output,
+                temp_override,
+                top_p_override,
+                effort_override.as_deref(),
                 stream_tx,
                 stream_cancel,
             )

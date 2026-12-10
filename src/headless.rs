@@ -15,6 +15,7 @@ pub async fn run_headless(args: Vec<String>) {
     let mut url_arg: Option<String> = None;
     let mut ctx_arg: Option<usize> = None;
     let mut steps_arg: Option<usize> = None;
+    let mut effort_arg: Option<String> = None;
     let mut verbose = false;
     let mut test_tools = false;
     let mut no_tools = false;
@@ -77,6 +78,12 @@ pub async fn run_headless(args: Vec<String>) {
                     i += 1;
                 }
             }
+            "--effort" => {
+                if i + 1 < args.len() {
+                    effort_arg = Some(args[i + 1].clone());
+                    i += 1;
+                }
+            }
             "--help" | "-h" => {
                 print_help();
                 return;
@@ -111,6 +118,7 @@ pub async fn run_headless(args: Vec<String>) {
             url_arg.as_deref(),
             ctx_arg,
             steps_arg,
+            effort_arg.as_deref(),
             verbose,
             no_tools,
         )
@@ -165,6 +173,7 @@ pub fn print_help() {
     );
     println!("    -s, --steps <N>           Max agent tool-iteration steps (default: 16 for deep, 8 for prompt)");
     println!("    -c, --ctx, --context <N>  Context window limit in tokens (default: 16384)");
+    println!("    --effort <LEVEL>          Reasoning effort override: off, low, high, xhigh");
     println!("    -v, --verbose             Print real-time stream telemetry (TTFT, TPS, prompt/completion tokens)");
     println!(
         "    --no-tools                Disable tool execution (pure text generation / completion)"
@@ -428,6 +437,7 @@ pub async fn run_agent_session(
     server_url_override: Option<&str>,
     ctx_override: Option<usize>,
     custom_steps: Option<usize>,
+    effort_override: Option<&str>,
     verbose: bool,
     no_tools: bool,
 ) {
@@ -503,6 +513,7 @@ pub async fn run_agent_session(
         is_deep,
         custom_steps,
     );
+    agent_cfg.reasoning_effort = effort_override.map(|s| s.to_string());
     let lower_q = query.to_lowercase();
     agent_cfg.initial_forced_tool = if lower_q.starts_with("/calc") {
         Some("execute_python".to_string())
