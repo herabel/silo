@@ -8,31 +8,57 @@ static DDG_BACKOFF_SECS: AtomicU32 = AtomicU32::new(30);
 
 static ACTIVE_SCRATCHPAD: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
 
+tokio::task_local! {
+    static TASK_SCRATCHPAD: std::sync::Arc<std::sync::RwLock<String>>;
+}
+
+/// Run `f` with an isolated task-local scratchpad (for subagents / persistent loops).
+pub async fn with_task_scratchpad<F, R>(initial: String, f: F) -> R
+where
+    F: std::future::Future<Output = R>,
+{
+    let cell = std::sync::Arc::new(std::sync::RwLock::new(initial));
+    TASK_SCRATCHPAD.scope(cell, f).await
+}
+
+fn with_scratchpad_read<R>(f: impl FnOnce(&str) -> R) -> R {
+    if let Ok(cell) = TASK_SCRATCHPAD.try_with(|c| c.clone()) {
+        let g = cell.read().unwrap_or_else(|e| e.into_inner());
+        return f(&g);
+    }
+    let g = ACTIVE_SCRATCHPAD.read().unwrap_or_else(|e| e.into_inner());
+    f(&g)
+}
+
+fn with_scratchpad_write<R>(f: impl FnOnce(&mut String) -> R) -> R {
+    if let Ok(cell) = TASK_SCRATCHPAD.try_with(|c| c.clone()) {
+        let mut g = cell.write().unwrap_or_else(|e| e.into_inner());
+        return f(&mut g);
+    }
+    let mut g = ACTIVE_SCRATCHPAD.write().unwrap_or_else(|e| e.into_inner());
+    f(&mut g)
+}
+
 /// Retrieve a snapshot of the active in-RAM working memory / scratchpad.
 pub fn get_active_scratchpad() -> String {
-    ACTIVE_SCRATCHPAD.read().map(|b| b.clone()).unwrap_or_default()
+    with_scratchpad_read(|s| s.to_string())
 }
 
 /// Reset active in-RAM scratchpad.
 #[allow(dead_code)]
 pub fn clear_active_scratchpad() {
-    if let Ok(mut b) = ACTIVE_SCRATCHPAD.write() {
-        b.clear();
-    }
+    with_scratchpad_write(|s| s.clear());
 }
 
 /// Replace active in-RAM scratchpad with a session's saved state.
 pub fn set_active_scratchpad(content: &str) {
-    if let Ok(mut b) = ACTIVE_SCRATCHPAD.write() {
-        *b = content.to_string();
-    }
+    with_scratchpad_write(|s| {
+        *s = content.to_string();
+    });
 }
 
 pub async fn run_scratchpad(action: &str, content: &str) -> (bool, String) {
-    let mut buf = ACTIVE_SCRATCHPAD
-        .write()
-        .unwrap_or_else(|e| e.into_inner());
-    match action {
+    with_scratchpad_write(|buf| match action {
         "read" => {
             if buf.is_empty() {
                 (true, "(Scratchpad is empty)".to_string())
@@ -56,7 +82,7 @@ pub async fn run_scratchpad(action: &str, content: &str) -> (bool, String) {
             (true, "Scratchpad cleared.".to_string())
         }
         _ => (false, format!("Unknown scratchpad action: {}", action)),
-    }
+    })
 }
 
 pub fn is_ddg_available() -> bool {
@@ -2276,6 +2302,23 @@ pub async fn execute_tool(name: &str, raw_args: &str) -> (bool, String) {
     let lower_name = name.to_lowercase();
     let norm_args = crate::engine::clean_and_normalize_tool_arguments(&lower_name, raw_args);
     let args_str = norm_args.as_str();
+
+    if crate::engine::subagent::is_subagent_read_only()
+        && !is_read_only_tool(&lower_name)
+        && lower_name != "scratchpad"
+    {
+        return (
+            false,
+            format!(
+                "Permission denied: tool '{}' is disabled in read-only subagent mode.",
+                name
+            ),
+        );
+    }
+
+    if lower_name == "spawn_subagent" {
+        return crate::engine::subagent::execute_spawn_subagent(args_str).await;
+    }
 
     if lower_name == "execute_python"
         || lower_name == "python"

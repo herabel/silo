@@ -17,6 +17,8 @@ pub async fn run_headless(args: Vec<String>) {
     let mut steps_arg: Option<usize> = None;
     let mut effort_arg: Option<String> = None;
     let mut out_arg: Option<String> = None;
+    let mut parallel_agents: usize = 1;
+    let mut persistent = false;
     let mut verbose = false;
     let mut test_tools = false;
     let mut no_tools = false;
@@ -26,6 +28,17 @@ pub async fn run_headless(args: Vec<String>) {
         match args[i].as_str() {
             "--no-tools" => {
                 no_tools = true;
+            }
+            "--persistent" => {
+                persistent = true;
+            }
+            "--parallel-agents" => {
+                if i + 1 < args.len() {
+                    if let Ok(n) = args[i + 1].parse::<usize>() {
+                        parallel_agents = n.max(1);
+                    }
+                    i += 1;
+                }
             }
             "--verbose" | "-v" => {
                 verbose = true;
@@ -127,6 +140,8 @@ pub async fn run_headless(args: Vec<String>) {
             steps_arg,
             effort_arg.as_deref(),
             out_arg.as_deref(),
+            persistent,
+            parallel_agents,
             verbose,
             no_tools,
         )
@@ -182,6 +197,8 @@ pub fn print_help() {
     println!("    -s, --steps <N>           Max agent tool-iteration steps (default: 16 for deep, 8 for prompt)");
     println!("    -c, --ctx, --context <N>  Context window limit in tokens (default: 16384)");
     println!("    --effort <LEVEL>          Reasoning effort override: off, low, high, xhigh");
+    println!("    --persistent              Manager/Worker/Verifier persistent loop until checklist is verified");
+    println!("    --parallel-agents <N>     Max concurrent subagents (default: 1 sequential, auto-fallback on slot error)");
     println!("    -o, --out <FILE>          Write clean final Markdown report to FILE");
     println!("    -v, --verbose             Print real-time stream telemetry (TTFT, TPS, prompt/completion tokens)");
     println!(
@@ -211,6 +228,7 @@ pub fn print_help() {
     );
     println!("    • record_contradiction    Structured conflict & dialectic matrix tracking");
     println!("    • query_research_board    BM25 search over recorded findings, contradictions & gaps");
+    println!("    • spawn_subagent          Delegate an isolated task to a worker/coder/verifier subagent");
     println!();
     println!("EXAMPLES:");
     println!("    # 1. Launch privacy-first desktop UI (default):");
@@ -449,6 +467,8 @@ pub async fn run_agent_session(
     custom_steps: Option<usize>,
     effort_override: Option<&str>,
     out_path: Option<&str>,
+    persistent: bool,
+    parallel_agents: usize,
     verbose: bool,
     no_tools: bool,
 ) {
@@ -491,7 +511,9 @@ pub async fn run_agent_session(
     println!("  Silo Headless Session");
     println!(
         "  Mode:  {}",
-        if is_deep {
+        if persistent {
+            "🧠 PERSISTENT MANAGER + SUBAGENTS"
+        } else if is_deep {
             "🔬 DEEP RESEARCH"
         } else {
             "💬 STANDARD CHAT"
@@ -525,6 +547,7 @@ pub async fn run_agent_session(
         custom_steps,
     );
     agent_cfg.reasoning_effort = effort_override.map(|s| s.to_string());
+    agent_cfg.subagent_concurrency = parallel_agents.max(1);
     let lower_q = query.to_lowercase();
     agent_cfg.initial_forced_tool = if lower_q.starts_with("/calc") {
         Some("execute_python".to_string())
@@ -537,8 +560,13 @@ pub async fn run_agent_session(
     let (tx, mut rx) = unbounded_channel();
     let cancel_token = CancellationToken::new();
 
+    let query_owned = query.to_string();
     tokio::spawn(async move {
-        run_agent_loop(messages, agent_cfg, tx, cancel_token).await;
+        if persistent {
+            crate::engine::run_persistent_loop(&query_owned, agent_cfg, 4, tx, cancel_token).await;
+        } else {
+            run_agent_loop(messages, agent_cfg, tx, cancel_token).await;
+        }
     });
 
     let mut live_content = String::new();

@@ -189,29 +189,54 @@ impl ResearchBoard {
 
 static ACTIVE_RESEARCH_BOARD: RwLock<Option<ResearchBoard>> = RwLock::new(None);
 
-pub fn init_global_research_board(topic: &str) {
-    if let Ok(mut lock) = ACTIVE_RESEARCH_BOARD.write() {
-        *lock = Some(ResearchBoard::new(topic));
+tokio::task_local! {
+    static TASK_RESEARCH_BOARD: std::sync::Arc<RwLock<Option<ResearchBoard>>>;
+}
+
+/// Execute `f` with an isolated task-local ResearchBoard (for subagents / persistent sessions).
+pub async fn with_task_research_board<F, R>(initial: Option<ResearchBoard>, f: F) -> R
+where
+    F: std::future::Future<Output = R>,
+{
+    let cell = std::sync::Arc::new(RwLock::new(initial));
+    TASK_RESEARCH_BOARD.scope(cell, f).await
+}
+
+fn with_board_read<R>(f: impl FnOnce(&Option<ResearchBoard>) -> R) -> Option<R> {
+    if let Ok(cell) = TASK_RESEARCH_BOARD.try_with(|c| c.clone()) {
+        return cell.read().ok().map(|g| f(&*g));
     }
+    ACTIVE_RESEARCH_BOARD.read().ok().map(|g| f(&*g))
+}
+
+fn with_board_write<R>(f: impl FnOnce(&mut Option<ResearchBoard>) -> R) -> Option<R> {
+    if let Ok(cell) = TASK_RESEARCH_BOARD.try_with(|c| c.clone()) {
+        return cell.write().ok().map(|mut g| f(&mut *g));
+    }
+    ACTIVE_RESEARCH_BOARD.write().ok().map(|mut g| f(&mut *g))
+}
+
+pub fn init_global_research_board(topic: &str) {
+    with_board_write(|slot| {
+        *slot = Some(ResearchBoard::new(topic));
+    });
 }
 
 pub fn get_global_board_summary() -> String {
-    if let Ok(lock) = ACTIVE_RESEARCH_BOARD.read() {
-        if let Some(ref board) = *lock {
-            return board.summary_brief();
-        }
-    }
-    String::new()
+    with_board_read(|slot| {
+        slot.as_ref().map(|b| b.summary_brief()).unwrap_or_default()
+    })
+    .unwrap_or_default()
 }
 
 pub fn snapshot_global_research_board() -> Option<ResearchBoard> {
-    ACTIVE_RESEARCH_BOARD.read().ok().and_then(|l| l.clone())
+    with_board_read(|slot| slot.clone()).flatten()
 }
 
 pub fn restore_global_research_board(board: Option<ResearchBoard>) {
-    if let Ok(mut lock) = ACTIVE_RESEARCH_BOARD.write() {
-        *lock = board;
-    }
+    with_board_write(|slot| {
+        *slot = board;
+    });
 }
 
 pub fn query_dossier_bm25(dossier: &str, query: &str) -> String {
@@ -242,23 +267,24 @@ pub fn format_bounded_dossier(full: String) -> String {
 }
 
 pub fn query_global_research_board(query: &str) -> String {
-    let dossier = match ACTIVE_RESEARCH_BOARD.read() {
-        Ok(lock) => match *lock {
-            Some(ref board) => board.full_evidence_dossier(),
-            None => return "Research Board is not initialized for this session.".to_string(),
-        },
-        Err(_) => return "Research Board lock error.".to_string(),
+    let dossier = match with_board_read(|slot| match slot {
+        Some(ref board) => Ok(board.full_evidence_dossier()),
+        None => Err("Research Board is not initialized for this session.".to_string()),
+    }) {
+        Some(Ok(d)) => d,
+        Some(Err(msg)) => return msg,
+        None => return "Research Board lock error.".to_string(),
     };
     query_dossier_bm25(&dossier, query)
 }
 
 pub fn get_global_evidence_dossier() -> String {
-    if let Ok(lock) = ACTIVE_RESEARCH_BOARD.read() {
-        if let Some(ref board) = *lock {
-            return format_bounded_dossier(board.full_evidence_dossier());
-        }
-    }
-    String::new()
+    with_board_read(|slot| {
+        slot.as_ref()
+            .map(|b| format_bounded_dossier(b.full_evidence_dossier()))
+            .unwrap_or_default()
+    })
+    .unwrap_or_default()
 }
 
 pub fn record_finding_to_global_board(
@@ -268,26 +294,26 @@ pub fn record_finding_to_global_board(
     caveats: Option<&str>,
     verified: bool,
 ) -> String {
-    if let Ok(mut lock) = ACTIVE_RESEARCH_BOARD.write() {
-        if let Some(ref mut board) = *lock {
+    with_board_write(|slot| {
+        if let Some(ref mut board) = *slot {
             let id = board.record_finding(source, claim, details, caveats, verified);
-            return format!(
+            format!(
                 "✓ Finding #{} recorded in Research Board.\n{}",
                 id,
                 board.summary_brief()
-            );
+            )
         } else {
             let mut board = ResearchBoard::new("Unassigned Deep Research Session");
             let id = board.record_finding(source, claim, details, caveats, verified);
             let summary = board.summary_brief();
-            *lock = Some(board);
-            return format!(
+            *slot = Some(board);
+            format!(
                 "✓ Finding #{} recorded in new Research Board.\n{}",
                 id, summary
-            );
+            )
         }
-    }
-    "Error: Unable to lock Research Board for write.".to_string()
+    })
+    .unwrap_or_else(|| "Error: Unable to lock Research Board for write.".to_string())
 }
 
 pub fn record_contradiction_to_global_board(
@@ -298,8 +324,8 @@ pub fn record_contradiction_to_global_board(
     source_b: &str,
     analysis: &str,
 ) -> String {
-    if let Ok(mut lock) = ACTIVE_RESEARCH_BOARD.write() {
-        if let Some(ref mut board) = *lock {
+    with_board_write(|slot| {
+        if let Some(ref mut board) = *slot {
             let id = board.record_contradiction(point, claim_a, source_a, claim_b, source_b, analysis);
             return format!(
                 "✓ Contradiction #{} recorded in Research Board.\n{}",
@@ -307,8 +333,9 @@ pub fn record_contradiction_to_global_board(
                 board.summary_brief()
             );
         }
-    }
-    "Error: Unable to lock Research Board for write.".to_string()
+        "Error: Unable to lock Research Board for write.".to_string()
+    })
+    .unwrap_or_else(|| "Error: Unable to lock Research Board for write.".to_string())
 }
 
 

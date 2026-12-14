@@ -69,6 +69,10 @@ pub struct AgentConfig {
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub reasoning_effort: Option<String>,
+    pub subagent_concurrency: usize,
+    pub max_subagent_depth: usize,
+    pub read_only_tools_only: bool,
+    pub current_depth: usize,
 }
 
 impl AgentConfig {
@@ -99,6 +103,10 @@ impl AgentConfig {
             temperature: None,
             top_p: None,
             reasoning_effort: None,
+            subagent_concurrency: 1,
+            max_subagent_depth: 2,
+            read_only_tools_only: false,
+            current_depth: 0,
         }
     }
 }
@@ -214,6 +222,8 @@ pub fn format_tool_instruction(
         format!("Research Board Update:\n{}\n\n[DEEP RESEARCH GUIDANCE]: Working memory updated. Continue investigating remaining subtopics, probe for contradictions, or synthesize the final dossier if all key areas are verified.", out)
     } else if tool_name == "query_research_board" {
         format!("Research Board Search Results:\n{}\n\n[DEEP RESEARCH GUIDANCE]: Retrieved matching evidence from your Research Board. Incorporate these verified facts into your analysis or synthesis.{}", out, suffix)
+    } else if tool_name == "spawn_subagent" {
+        format!("Subagent Execution Report:\n{}\n\n[COORDINATOR GUIDANCE]: Review the subagent report, verify claims or delegate follow-up work if needed, and update your scratchpad checklist.{}", out, suffix)
     } else if tool_name == "execute_python" || tool_name == "python" {
         if is_deep {
             format!("Python Execution Result:\n{}\n\n[DEEP RESEARCH GUIDANCE]: Computation complete. Record verified numbers via `record_finding` or incorporate them into your analysis.{}", out, suffix)
@@ -254,6 +264,42 @@ fn process_tool_outcome(
 
 /// Runs the unified autonomous agent loop shared by both headless CLI and egui desktop UI.
 pub async fn run_agent_loop(
+    messages: Vec<ChatMessage>,
+    config: AgentConfig,
+    tx: UnboundedSender<AgentEvent>,
+    cancel_token: CancellationToken,
+) {
+    if crate::engine::subagent::SUBAGENT_CTX
+        .try_with(|_| ())
+        .is_ok()
+    {
+        run_agent_loop_inner(messages, config, tx, cancel_token).await;
+    } else {
+        let sub_ctx = crate::engine::subagent::SubagentContext {
+            base_url: config.base_url.clone(),
+            api_key: config.api_key.clone(),
+            model: config.model.clone(),
+            system_prompt: config.system_prompt.clone(),
+            context_config: config.context_config.clone(),
+            depth: config.current_depth,
+            max_depth: config.max_subagent_depth,
+            read_only_mode: config.read_only_tools_only,
+            concurrency: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(
+                config.subagent_concurrency.max(1),
+            )),
+            sequential_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            tx: tx.clone(),
+            cancel_token: cancel_token.clone(),
+        };
+        crate::engine::subagent::with_subagent_context(
+            sub_ctx,
+            run_agent_loop_inner(messages, config, tx, cancel_token),
+        )
+        .await;
+    }
+}
+
+async fn run_agent_loop_inner(
     mut messages: Vec<ChatMessage>,
     config: AgentConfig,
     tx: UnboundedSender<AgentEvent>,
@@ -594,10 +640,18 @@ pub async fn run_agent_loop(
                 return;
             }
 
-            let is_ro = is_read_only_tool(&tool_calls[idx].name);
+            let can_parallel = |name: &str| -> bool {
+                if name.eq_ignore_ascii_case("spawn_subagent") {
+                    config.subagent_concurrency > 1
+                } else {
+                    is_read_only_tool(name)
+                }
+            };
+
+            let is_ro = can_parallel(&tool_calls[idx].name);
             let mut batch = Vec::new();
             if is_ro {
-                while idx < tool_calls.len() && is_read_only_tool(&tool_calls[idx].name) {
+                while idx < tool_calls.len() && can_parallel(&tool_calls[idx].name) {
                     batch.push(&tool_calls[idx]);
                     idx += 1;
                 }
@@ -614,18 +668,17 @@ pub async fn run_agent_loop(
             });
 
             if is_parallel {
-                let mut handles = Vec::new();
-                for tc in &batch {
+                let futs = batch.iter().map(|tc| {
                     let name = tc.name.clone();
                     let args = tc.arguments.clone();
                     let id = tc.id.clone();
-                    handles.push(tokio::spawn(async move {
+                    async move {
                         let (ok, out) = execute_tool(&name, &args).await;
                         (id, name, args, ok, out)
-                    }));
-                }
-                for handle in handles {
-                    if let Ok((id, name, args, ok, out)) = handle.await {
+                    }
+                });
+                let results = futures_util::future::join_all(futs).await;
+                for (id, name, args, ok, out) in results {
                         let key = (name.clone(), args.trim().to_string());
                         let total = call_counts.entry(key.clone()).or_insert(0);
                         *total += 1;
@@ -671,7 +724,6 @@ pub async fn run_agent_loop(
                                 system_message: loop_msg,
                             });
                         }
-                    }
                 }
             } else {
                 let tc = batch[0];

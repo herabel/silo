@@ -253,6 +253,24 @@ pub fn build_tool_definitions() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "spawn_subagent",
+                "description": "Launch an isolated subagent with its own clean context and scratchpad. Runs sequentially by default (or in parallel if --parallel-agents > 1, with automatic fallback). Use for focused coding, research, or read-only verification.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "role": {"type": "string", "enum": ["worker", "coder", "verifier", "researcher"], "description": "Subagent role ('verifier' defaults to read_only=true)."},
+                        "task": {"type": "string", "description": "Self-contained task brief with file paths, requirements, and definition of done."},
+                        "effort": {"type": "string", "enum": ["off", "low", "high", "xhigh"], "description": "Optional reasoning effort override for this subagent."},
+                        "max_steps": {"type": "integer", "description": "Max tool steps for the subagent (default: 10, max: 24)."},
+                        "read_only": {"type": "boolean", "description": "If true, disables write_file/edit_file/run_command inside the subagent."}
+                    },
+                    "required": ["task"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "run_skill",
                 "description": skill_desc,
                 "parameters": {
