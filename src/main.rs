@@ -5,6 +5,7 @@ mod mcp;
 mod runtime_env;
 mod session;
 mod ui_render;
+mod unicode_text;
 pub mod vault;
 
 use app::SiloApp;
