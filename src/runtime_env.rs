@@ -202,6 +202,8 @@ pub fn build_configured_system_prompt(config: &ContextConfig) -> String {
             );
             directives
                 .push("- `fetch_page(url, query)`: Read webpage or paper markdown content. When 'query' is provided, performs deterministic in-memory BM25 chunk ranking (RAG) and returns top relevant chunks.".to_string());
+            directives
+                .push("- `query_research_board(query)`: Search the session's Research Board (recorded findings, contradictions, and auto-ingested evidence) via BM25. Use this to retrieve older verified facts without re-fetching pages, especially if the evidence dossier was truncated at 16 KB.".to_string());
 
             let installed_skills = crate::engine::skills::list_installed_skills();
             if !installed_skills.is_empty() {

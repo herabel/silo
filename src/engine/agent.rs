@@ -30,6 +30,7 @@ PHASE 1: SCOUT & QUERY EXPANSION (Steps 1-4)
 PHASE 2: DEEP INGESTION & EVIDENCE RECORDING (Steps 5-12)
 - Do not stop at abstracts or summaries. Call `fetch_arxiv_paper(paper_id, query)` and `fetch_page(url, query)` on the most promising primary sources to extract detailed claims, methods, data, numbers, and limitations.
 - Record every concrete finding immediately with `record_finding(source, claim, details, caveats, verified)`.
+- Use `query_research_board(query)` at any point to retrieve earlier findings, numbers, or contradictions from the session's Research Board via BM25 without re-fetching sources.
 - Use `execute_python` for any calculations, data verification, statistical checks, or logical consistency tests that strengthen understanding.
 - Actively pursue the “why” and “how” behind every major claim. If a source states a conclusion, dig into the underlying mechanism, methodology, or data that supports (or weakens) it.
 

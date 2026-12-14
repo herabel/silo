@@ -720,6 +720,7 @@ pub fn extract_text_tool_calls(text: &str) -> Vec<ToolCallInfo> {
         "fetchpage",
         "record_finding",
         "record_contradiction",
+        "query_research_board",
         "run_skill",
     ];
     let lower_text = text.to_lowercase();
@@ -1065,6 +1066,7 @@ pub fn strip_tool_tags(text: &str) -> String {
         "fetchpage",
         "record_finding",
         "record_contradiction",
+        "query_research_board",
         "run_skill",
         "tool_call",
         "function",
