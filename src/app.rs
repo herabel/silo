@@ -2239,12 +2239,17 @@ impl eframe::App for SiloApp {
                                 .rounding(Rounding::same(6.0))
                                 .inner_margin(Margin::symmetric(8.0, 5.0))
                                 .show(ui, |ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.session_filter)
-                                            .hint_text("Search sessions...")
-                                            .desired_width(side_w)
-                                            .font(egui::TextStyle::Body)
-                                            .frame(false),
+                                    crate::unicode_text::show_unicode_text_edit(
+                                        ui,
+                                        "session_filter_input",
+                                        &mut self.session_filter,
+                                        false,
+                                        |e| {
+                                            e.hint_text("Search sessions...")
+                                                .desired_width(side_w)
+                                                .font(egui::TextStyle::Body)
+                                                .frame(false)
+                                        },
                                     );
                                 });
 
@@ -2513,13 +2518,18 @@ impl eframe::App for SiloApp {
                                     .max_height(100.0)
                                     .auto_shrink([false, true])
                                     .show(ui, |ui| {
-                                        ui.add(
-                                            egui::TextEdit::multiline(&mut self.input_text)
-                                                .hint_text("Ask anything, or run /deep, /calc, /run, /skill... (Ctrl+Enter to send)")
-                                                .desired_rows(2)
-                                                .desired_width(f32::INFINITY)
-                                                .font(egui::TextStyle::Body)
-                                                .frame(false),
+                                        crate::unicode_text::show_unicode_text_edit(
+                                            ui,
+                                            "main_chat_input",
+                                            &mut self.input_text,
+                                            true,
+                                            |e| {
+                                                e.hint_text("Ask anything, or run /deep, /calc, /run, /skill... (Ctrl+Enter to send)")
+                                                    .desired_rows(2)
+                                                    .desired_width(f32::INFINITY)
+                                                    .font(egui::TextStyle::Body)
+                                                    .frame(false)
+                                            },
                                         )
                                     })
                                     .inner;
@@ -3584,11 +3594,17 @@ impl eframe::App for SiloApp {
                                                     });
 
                                                     ui.add_space(4.0);
-                                                    if ui.add(
-                                                        egui::TextEdit::multiline(&mut sess.context_config.custom_system_prompt)
-                                                            .hint_text("Enter custom directives, background story, or persona rules...")
-                                                            .desired_rows(4)
-                                                            .desired_width(ui.available_width()),
+                                                    let avail_w = ui.available_width();
+                                                    if crate::unicode_text::show_unicode_text_edit(
+                                                        ui,
+                                                        "custom_system_prompt_input",
+                                                        &mut sess.context_config.custom_system_prompt,
+                                                        true,
+                                                        |e| {
+                                                            e.hint_text("Enter custom directives, background story, or persona rules...")
+                                                                .desired_rows(4)
+                                                                .desired_width(avail_w)
+                                                        },
                                                     ).changed() {
                                                         save_needed = true;
                                                     }

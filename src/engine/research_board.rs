@@ -233,7 +233,7 @@ pub fn format_bounded_dossier(full: String) -> String {
             end -= 1;
         }
         return format!(
-            "{}\n\n...[Evidence Board truncated at 16 KB from {} KB; use `query_research_board(query)` to retrieve specific older findings]...",
+            "{}\n\n...[Evidence Board truncated at 16 KB from {} KB; tools are disabled for synthesis, so write directly from the verified facts above]...",
             &full[..end],
             full.len() / 1024
         );
@@ -433,7 +433,7 @@ We present practical laser fault injection against NTT polynomial multiplication
 
         let dossier = format_bounded_dossier(full);
         assert!(dossier.len() <= 16_500);
-        assert!(dossier.contains("query_research_board"));
+        assert!(dossier.contains("truncated at 16 KB"));
     }
 }
 
