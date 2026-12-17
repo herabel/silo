@@ -14,6 +14,7 @@ pub async fn run_headless(args: Vec<String>) {
     let mut model_arg: Option<String> = None;
     let mut url_arg: Option<String> = None;
     let mut ctx_arg: Option<usize> = None;
+    let mut max_tokens_arg: Option<usize> = None;
     let mut steps_arg: Option<usize> = None;
     let mut effort_arg: Option<String> = None;
     let mut out_arg: Option<String> = None;
@@ -64,6 +65,14 @@ pub async fn run_headless(args: Vec<String>) {
                 if i + 1 < args.len() {
                     if let Ok(c) = args[i + 1].parse::<usize>() {
                         ctx_arg = Some(c);
+                    }
+                    i += 1;
+                }
+            }
+            "--max-tokens" | "--max-output" => {
+                if i + 1 < args.len() {
+                    if let Ok(m) = args[i + 1].parse::<usize>() {
+                        max_tokens_arg = Some(m);
                     }
                     i += 1;
                 }
@@ -137,6 +146,7 @@ pub async fn run_headless(args: Vec<String>) {
             model_arg.as_deref(),
             url_arg.as_deref(),
             ctx_arg,
+            max_tokens_arg,
             steps_arg,
             effort_arg.as_deref(),
             out_arg.as_deref(),
@@ -196,6 +206,7 @@ pub fn print_help() {
     );
     println!("    -s, --steps <N>           Max agent tool-iteration steps (default: 16 for deep, 8 for prompt)");
     println!("    -c, --ctx, --context <N>  Context window limit in tokens (default: 16384)");
+    println!("    --max-tokens <N>          Max output tokens per turn (default: half of ctx, 4096..32768; clamped dynamically)");
     println!("    --effort <LEVEL>          Reasoning effort override: off, low, high, xhigh");
     println!("    --persistent              Manager/Worker/Verifier persistent loop until checklist is verified");
     println!("    --parallel-agents <N>     Max concurrent subagents (default: 1 sequential, auto-fallback on slot error)");
@@ -464,6 +475,7 @@ pub async fn run_agent_session(
     model_override: Option<&str>,
     server_url_override: Option<&str>,
     ctx_override: Option<usize>,
+    max_tokens_override: Option<usize>,
     custom_steps: Option<usize>,
     effort_override: Option<&str>,
     out_path: Option<&str>,
@@ -473,7 +485,9 @@ pub async fn run_agent_session(
     no_tools: bool,
 ) {
     let ctx_window = ctx_override.unwrap_or(16384);
-    let max_output = (ctx_window / 4).clamp(1024, 4096);
+    let max_output = max_tokens_override
+        .unwrap_or_else(|| (ctx_window / 2).clamp(4096, 32768))
+        .min(ctx_window.saturating_sub(1024).max(1024));
     let config = crate::app::AppConfig::load();
     let base_url_str = server_url_override
         .map(|s| s.to_string())

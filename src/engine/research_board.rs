@@ -469,6 +469,13 @@ pub fn auto_ingest_search_results(raw_out: &str) {
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_out) {
         if let Some(arr) = val.as_array() {
             for item in arr.iter().take(3) {
+                if item
+                    .get("academic_fallback")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
                 let title = item.get("title").and_then(|t| t.as_str()).unwrap_or("");
                 let url = item.get("url").and_then(|u| u.as_str()).unwrap_or("");
                 let snippet = item.get("snippet").and_then(|s| s.as_str()).unwrap_or("");

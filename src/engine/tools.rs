@@ -435,31 +435,107 @@ pub async fn run_web_scout_fetch(url: &str, query: Option<&str>) -> (bool, Strin
     }
 
     // Native Rust HTTP fetch fallback if web_scout binary is not in PATH or local directory
+    let ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+    let mut last_err = String::new();
     let client_res = reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
-        .timeout(Duration::from_secs(10))
+        .user_agent(ua)
+        .timeout(Duration::from_secs(15))
         .build();
 
     if let Ok(client) = client_res {
-        if let Ok(resp) = client.get(clean_url).send().await {
-            if resp.status().is_success() {
-                if let Ok(html) = resp.text().await {
-                    let text = strip_html_tags(&html);
-                    let lines: Vec<&str> = text
-                        .lines()
-                        .map(|l| l.trim())
-                        .filter(|l| !l.is_empty())
-                        .collect();
-                    let cleaned_body = lines.join("\n");
-                    if !cleaned_body.trim().is_empty() {
-                        return (true, format_fetch_result(&cleaned_body, query));
+        match client
+            .get(clean_url)
+            .header(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            .header("Accept-Language", "en-US,en;q=0.9,ru;q=0.8")
+            .header("Upgrade-Insecure-Requests", "1")
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    if let Ok(html) = resp.text().await {
+                        let text = strip_html_tags(&html);
+                        let lines: Vec<&str> = text
+                            .lines()
+                            .map(|l| l.trim())
+                            .filter(|l| !l.is_empty())
+                            .collect();
+                        let cleaned_body = lines.join("\n");
+                        if !cleaned_body.trim().is_empty() {
+                            return (true, format_fetch_result(&cleaned_body, query));
+                        }
                     }
+                    last_err = "empty body from HTTP 200".to_string();
+                } else {
+                    last_err = format!("HTTP {}", status);
                 }
+            }
+            Err(e) => {
+                last_err = format!("reqwest error: {}", e);
             }
         }
     }
 
-    (false, format!("Failed to read URL via web_scout: {}", url))
+    // System curl fallback (different TLS fingerprint / HTTP2 behavior helps on strict gov/WAF sites)
+    let mut curl_cmd = Command::new("curl");
+    curl_cmd
+        .args([
+            "-sSL",
+            "--compressed",
+            "--connect-timeout",
+            "5",
+            "--max-time",
+            "15",
+            "-A",
+            ua,
+            "-H",
+            "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "-H",
+            "Accept-Language: en-US,en;q=0.9,ru;q=0.8",
+            clean_url,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        curl_cmd.creation_flags(0x08000000);
+    }
+    if let Ok(mut child) = curl_cmd.spawn() {
+        if let Ok(Ok(status)) = timeout(Duration::from_secs(18), child.wait()).await {
+            let mut buf = Vec::new();
+            if let Some(mut out) = child.stdout.take() {
+                let _ = out.read_to_end(&mut buf).await;
+            }
+            if status.success() && !buf.is_empty() {
+                let html = String::from_utf8_lossy(&buf);
+                let text = strip_html_tags(&html);
+                let lines: Vec<&str> = text
+                    .lines()
+                    .map(|l| l.trim())
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                let cleaned_body = lines.join("\n");
+                if !cleaned_body.trim().is_empty() {
+                    return (true, format_fetch_result(&cleaned_body, query));
+                }
+            } else if last_err.is_empty() {
+                last_err = format!("curl exit {}", status);
+            }
+        }
+    }
+
+    (
+        false,
+        format!(
+            "Failed to fetch URL ({}): {}",
+            if last_err.is_empty() { "unreachable or blocked" } else { &last_err },
+            clean_url
+        ),
+    )
 }
 
 pub fn clean_search_query(raw: &str) -> String {
@@ -1635,6 +1711,68 @@ pub async fn run_fetch_arxiv_paper(id_or_url: &str, query: Option<&str>) -> (boo
     (false, format!("Failed to retrieve arXiv paper: {}", clean_id))
 }
 
+async fn native_bing_rss_search(query: &str, limit: usize) -> Result<String, String> {
+    let client = reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(6))
+        .build()
+        .map_err(|e| format!("Client error: {}", e))?;
+
+    let url = format!(
+        "https://www.bing.com/search?q={}&format=rss",
+        urlencoding_encode(query)
+    );
+    let body = client
+        .get(&url)
+        .header("Accept", "application/rss+xml, application/xml, text/xml")
+        .send()
+        .await
+        .map_err(|e| format!("Bing RSS error: {}", e))?
+        .text()
+        .await
+        .map_err(|e| format!("Bing RSS body error: {}", e))?;
+
+    let item_re = regex::Regex::new(r"(?s)<item>(.*?)</item>").map_err(|e| e.to_string())?;
+    let title_re = regex::Regex::new(r"(?s)<title>(.*?)</title>").map_err(|e| e.to_string())?;
+    let link_re = regex::Regex::new(r"(?s)<link>(.*?)</link>").map_err(|e| e.to_string())?;
+    let desc_re =
+        regex::Regex::new(r"(?s)<description>(.*?)</description>").map_err(|e| e.to_string())?;
+
+    let mut results = Vec::new();
+    for cap in item_re.captures_iter(&body) {
+        let block = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        let title = title_re
+            .captures(block)
+            .and_then(|c| c.get(1))
+            .map(|m| strip_html_tags(m.as_str()).replace("&amp;", "&").trim().to_string())
+            .unwrap_or_default();
+        let link = link_re
+            .captures(block)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().replace("&amp;", "&").trim().to_string())
+            .unwrap_or_default();
+        let snippet = desc_re
+            .captures(block)
+            .and_then(|c| c.get(1))
+            .map(|m| strip_html_tags(m.as_str()).replace("&amp;", "&").trim().to_string())
+            .unwrap_or_default();
+        if !title.is_empty() && !link.is_empty() {
+            results.push(serde_json::json!({
+                "title": title,
+                "url": link,
+                "snippet": snippet,
+                "source": "bing"
+            }));
+            if results.len() >= limit {
+                break;
+            }
+        }
+    }
+
+    serde_json::to_string_pretty(&results).map_err(|e| e.to_string())
+}
+
 pub async fn run_web_search(raw_query: &str, limit: usize) -> (bool, String) {
     let query = clean_search_query(raw_query);
     if query.is_empty() {
@@ -1707,21 +1845,49 @@ pub async fn run_web_search(raw_query: &str, limit: usize) -> (bool, String) {
         }
     }
 
-    // 2. Academic & Technical Literature (OpenAlex: 250M+ peer-reviewed papers & preprints - ~600-1000ms)
+    // 1.7. Bing RSS general web search fallback (fast XML, works when DDG is blocked/throttled)
+    if let Ok(out_bing) = native_bing_rss_search(&query, limit).await {
+        if out_bing.starts_with('[') && out_bing.len() > 2 {
+            return (true, out_bing);
+        }
+    }
+
+    // 2. Wikipedia Search API Fallback (general reference before academic-only DBs)
+    if let Ok(out_wiki) = native_wikipedia_search(&query, limit).await {
+        if out_wiki.starts_with('[') && out_wiki.len() > 2 {
+            return (true, out_wiki);
+        }
+    }
+
+    // 3. Academic & Technical Literature (OpenAlex - fallback only; tagged so ResearchBoard avoids noise)
+    let mark_academic = |raw: String| -> String {
+        if let Ok(mut arr) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) {
+            for item in &mut arr {
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("academic_fallback".to_string(), serde_json::json!(true));
+                }
+            }
+            if let Ok(s) = serde_json::to_string_pretty(&arr) {
+                return s;
+            }
+        }
+        raw
+    };
+
     if let Ok(out_alex) = native_openalex_search(&query, limit).await {
         if out_alex.starts_with('[') && out_alex.len() > 2 {
-            return (true, out_alex);
+            return (true, mark_academic(out_alex));
         }
     }
     if !simplified.is_empty() && simplified != query {
         if let Ok(out_alex) = native_openalex_search(&simplified, limit).await {
             if out_alex.starts_with('[') && out_alex.len() > 2 {
-                return (true, out_alex);
+                return (true, mark_academic(out_alex));
             }
         }
     }
 
-    // 2b. Specific technical domain anchor on OpenAlex
+    // 3b. Specific technical domain anchor on OpenAlex
     let q_words: Vec<&str> = query.split_whitespace().collect();
     if q_words.len() > 1 {
         for w in &q_words {
@@ -1729,24 +1895,17 @@ pub async fn run_web_search(raw_query: &str, limit: usize) -> (bool, String) {
             if clean_w.len() >= 7 && !clean_w.eq_ignore_ascii_case("attack") && !clean_w.eq_ignore_ascii_case("timing") && !clean_w.eq_ignore_ascii_case("vulnerability") {
                 if let Ok(out_anchor) = native_openalex_search(clean_w, limit).await {
                     if out_anchor.starts_with('[') && out_anchor.len() > 2 {
-                        return (true, out_anchor);
+                        return (true, mark_academic(out_anchor));
                     }
                 }
             }
         }
     }
 
-    // 3. CrossRef Academic Metadata Fallback (~600ms)
+    // 4. CrossRef Academic Metadata Fallback (~600ms)
     if let Ok(out_cross) = native_crossref_search(&query, limit).await {
         if out_cross.starts_with('[') && out_cross.len() > 2 {
-            return (true, out_cross);
-        }
-    }
-
-    // 4. Wikipedia Search API Fallback (ru/en - ~500ms)
-    if let Ok(out_wiki) = native_wikipedia_search(&query, limit).await {
-        if out_wiki.starts_with('[') && out_wiki.len() > 2 {
-            return (true, out_wiki);
+            return (true, mark_academic(out_cross));
         }
     }
 
