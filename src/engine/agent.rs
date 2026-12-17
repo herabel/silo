@@ -327,7 +327,10 @@ async fn run_agent_loop_inner(
                 .iter()
                 .any(|m| m.content.contains("[SYNTHESIS MANDATE]"))
         {
-            let evidence = crate::engine::get_global_evidence_dossier();
+            let evidence = crate::engine::get_global_evidence_dossier_for_ctx(
+                config.context_config.context_window_tokens,
+                config.context_config.max_output_tokens,
+            );
             let mandate = if !evidence.is_empty() {
                 format!(
                     "[SYNTHESIS MANDATE]: Research phase complete and all tools are now DISABLED (do NOT invoke `query_research_board` or any other tool). Synthesize your exhaustive, publication-grade technical dossier with detailed architectural mechanics, code-level pitfalls, contradiction analysis, and full citations based on your evidence board:\n\n{}",
@@ -529,7 +532,10 @@ async fn run_agent_loop_inner(
                                 "[Agentic Nudge]: Model concluded reasoning without emitting text. Nudging for final synthesis...".to_string(),
                             ));
                             let asst = ChatMessage::assistant("*(Completed reasoning)*", thinking.clone());
-                            let evidence = crate::engine::get_global_evidence_dossier();
+                            let evidence = crate::engine::get_global_evidence_dossier_for_ctx(
+                config.context_config.context_window_tokens,
+                config.context_config.max_output_tokens,
+            );
                             let prompt = if !evidence.is_empty() {
                                 format!("[DEEP RESEARCH INSTRUCTION]: You completed your investigation. Now synthesize your exhaustive publication-grade technical dossier with full technical depth and citations, incorporating your evidence board:\n\n{}", evidence)
                             } else {
@@ -589,7 +595,10 @@ async fn run_agent_loop_inner(
 
             if tool_calls.is_empty() {
                 if config.is_deep {
-                    let evidence = crate::engine::get_global_evidence_dossier();
+                    let evidence = crate::engine::get_global_evidence_dossier_for_ctx(
+                config.context_config.context_window_tokens,
+                config.context_config.max_output_tokens,
+            );
                     if !evidence.is_empty()
                         && !messages
                             .iter()

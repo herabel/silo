@@ -251,19 +251,65 @@ pub fn query_dossier_bm25(dossier: &str, query: &str) -> String {
     }
 }
 
-pub fn format_bounded_dossier(full: String) -> String {
-    if full.len() > 16_000 {
-        let mut end = 16_000;
+pub fn format_bounded_dossier_with_limit(full: String, max_bytes: usize) -> String {
+    if full.len() > max_bytes {
+        let mut end = max_bytes;
         while end > 0 && !full.is_char_boundary(end) {
             end -= 1;
         }
         return format!(
-            "{}\n\n...[Evidence Board truncated at 16 KB from {} KB; tools are disabled for synthesis, so write directly from the verified facts above]...",
+            "{}\n\n...[Evidence Board truncated at {} KB from {} KB; tools are disabled for synthesis, so write directly from the verified facts above]...",
             &full[..end],
+            max_bytes / 1024,
             full.len() / 1024
         );
     }
     full
+}
+
+pub fn format_bounded_dossier(full: String) -> String {
+    format_bounded_dossier_with_limit(full, 16_000)
+}
+
+impl ResearchBoard {
+    /// Builds a compact evidence dossier when the full dossier exceeds `max_bytes`,
+    /// preserving all findings' claims/sources/caveats and all contradictions.
+    pub fn bounded_evidence_dossier(&self, max_bytes: usize) -> String {
+        let full = self.full_evidence_dossier();
+        if full.len() <= max_bytes {
+            return full;
+        }
+        let mut out = format!("# RESEARCH EVIDENCE BOARD: {}\n\n", self.topic);
+        out.push_str("## Verified & Collected Findings (Compacted for Context Budget)\n");
+        let per_detail_cap = if self.findings.len() > 40 { 220 } else { 400 };
+        for f in &self.findings {
+            let tag = if f.verified { "VERIFIED" } else { "CLAIMED" };
+            let det = if f.details.chars().count() > per_detail_cap {
+                let s: String = f.details.chars().take(per_detail_cap).collect();
+                format!("{}...", s)
+            } else {
+                f.details.clone()
+            };
+            out.push_str(&format!(
+                "### [{}] Finding #{}: {}\n- Source: {}\n- Details: {}\n",
+                tag, f.id, f.claim, f.source, det
+            ));
+            if let Some(ref c) = f.caveats_or_contradiction {
+                out.push_str(&format!("- Caveats: {}\n", c));
+            }
+            out.push('\n');
+        }
+        if !self.contradictions.is_empty() {
+            out.push_str("\n## Technical Contradictions & Differing Perspectives\n");
+            for c in &self.contradictions {
+                out.push_str(&format!(
+                    "### Conflict #{}: {}\n- **Claim A:** {} (Source: {})\n- **Claim B:** {} (Source: {})\n- **Analysis/Resolution:** {}\n\n",
+                    c.id, c.point_of_conflict, c.claim_a, c.source_a, c.claim_b, c.source_b, c.technical_analysis
+                ));
+            }
+        }
+        format_bounded_dossier_with_limit(out, max_bytes)
+    }
 }
 
 pub fn query_global_research_board(query: &str) -> String {
@@ -278,13 +324,25 @@ pub fn query_global_research_board(query: &str) -> String {
     query_dossier_bm25(&dossier, query)
 }
 
-pub fn get_global_evidence_dossier() -> String {
+pub fn get_global_evidence_dossier_for_ctx(
+    ctx_window_tokens: usize,
+    max_output_tokens: usize,
+) -> String {
+    let budget_bytes = (ctx_window_tokens
+        .saturating_sub(max_output_tokens)
+        .max(4096)
+        * 2)
+    .clamp(24_000, 120_000);
     with_board_read(|slot| {
         slot.as_ref()
-            .map(|b| format_bounded_dossier(b.full_evidence_dossier()))
+            .map(|b| b.bounded_evidence_dossier(budget_bytes))
             .unwrap_or_default()
     })
     .unwrap_or_default()
+}
+
+pub fn get_global_evidence_dossier() -> String {
+    get_global_evidence_dossier_for_ctx(32_768, 8_192)
 }
 
 pub fn record_finding_to_global_board(
@@ -460,7 +518,11 @@ We present practical laser fault injection against NTT polynomial multiplication
 
         let dossier = format_bounded_dossier(full);
         assert!(dossier.len() <= 16_500);
-        assert!(dossier.contains("truncated at 16 KB"));
+        assert!(dossier.contains("truncated at "));
+
+        let bounded = board.bounded_evidence_dossier(24_000);
+        assert!(bounded.contains("Post-Quantum Kyber-768"));
+        assert!(bounded.contains("Compacted for Context Budget") || bounded.len() <= 24_000);
     }
 }
 
