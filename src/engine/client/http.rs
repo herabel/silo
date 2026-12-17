@@ -124,12 +124,19 @@ pub async fn stream_completion(
     let top_p = top_p_override.unwrap_or(default_top_p);
     let reasoning_effort = reasoning_effort_override.or(default_effort);
 
+    let est_prompt_tokens: usize = payload_messages
+        .iter()
+        .map(|m| m.get("content").and_then(|v| v.as_str()).map(|s| s.len() / 4 + 12).unwrap_or(16))
+        .sum();
+    let available_for_output = context_window_tokens.saturating_sub(est_prompt_tokens).max(512);
+    let effective_max_tokens = max_output_tokens.min(available_for_output).max(256);
+
     let mut body = json!({
         "model": model,
         "messages": payload_messages,
         "temperature": temperature,
         "top_p": top_p,
-        "max_tokens": max_output_tokens.max(256),
+        "max_tokens": effective_max_tokens,
         "stream": true,
     });
 

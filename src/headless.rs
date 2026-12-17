@@ -14,9 +14,13 @@ pub async fn run_headless(args: Vec<String>) {
     let mut model_arg: Option<String> = None;
     let mut url_arg: Option<String> = None;
     let mut ctx_arg: Option<usize> = None;
+    let mut max_tokens_arg: Option<usize> = None;
     let mut steps_arg: Option<usize> = None;
     let mut effort_arg: Option<String> = None;
     let mut out_arg: Option<String> = None;
+    let mut parallel_agents: usize = 1;
+    let mut persistent = false;
+    let mut strict_synthesis = false;
     let mut verbose = false;
     let mut test_tools = false;
     let mut no_tools = false;
@@ -26,6 +30,20 @@ pub async fn run_headless(args: Vec<String>) {
         match args[i].as_str() {
             "--no-tools" => {
                 no_tools = true;
+            }
+            "--persistent" => {
+                persistent = true;
+            }
+            "--strict-synthesis" => {
+                strict_synthesis = true;
+            }
+            "--parallel-agents" => {
+                if i + 1 < args.len() {
+                    if let Ok(n) = args[i + 1].parse::<usize>() {
+                        parallel_agents = n.max(1);
+                    }
+                    i += 1;
+                }
             }
             "--verbose" | "-v" => {
                 verbose = true;
@@ -51,6 +69,14 @@ pub async fn run_headless(args: Vec<String>) {
                 if i + 1 < args.len() {
                     if let Ok(c) = args[i + 1].parse::<usize>() {
                         ctx_arg = Some(c);
+                    }
+                    i += 1;
+                }
+            }
+            "--max-tokens" | "--max-output" => {
+                if i + 1 < args.len() {
+                    if let Ok(m) = args[i + 1].parse::<usize>() {
+                        max_tokens_arg = Some(m);
                     }
                     i += 1;
                 }
@@ -124,9 +150,13 @@ pub async fn run_headless(args: Vec<String>) {
             model_arg.as_deref(),
             url_arg.as_deref(),
             ctx_arg,
+            max_tokens_arg,
             steps_arg,
             effort_arg.as_deref(),
             out_arg.as_deref(),
+            persistent,
+            parallel_agents,
+            strict_synthesis,
             verbose,
             no_tools,
         )
@@ -145,7 +175,7 @@ pub fn print_help() {
         .and_then(|n| n.to_str())
         .unwrap_or("silo");
 
-    println!("⚡ Silo v0.2.1 — Privacy-First Local AI Workbench & Autonomous Research Agent");
+    println!("⚡ Silo v0.2.2 — Privacy-First Local AI Workbench & Autonomous Research Agent");
     println!();
     println!("USAGE:");
     println!("    {bin_basename} [OPTIONS]");
@@ -181,7 +211,11 @@ pub fn print_help() {
     );
     println!("    -s, --steps <N>           Max agent tool-iteration steps (default: 16 for deep, 8 for prompt)");
     println!("    -c, --ctx, --context <N>  Context window limit in tokens (default: 16384)");
+    println!("    --max-tokens <N>          Max output tokens per turn (default: half of ctx, 4096..32768; clamped dynamically)");
     println!("    --effort <LEVEL>          Reasoning effort override: off, low, high, xhigh");
+    println!("    --persistent              Manager/Worker/Verifier persistent loop until checklist is verified");
+    println!("    --parallel-agents <N>     Max concurrent subagents (default: 1 sequential, auto-fallback on slot error)");
+    println!("    --strict-synthesis        Legacy --deep behavior: disable all tools immediately on synthesis phase");
     println!("    -o, --out <FILE>          Write clean final Markdown report to FILE");
     println!("    -v, --verbose             Print real-time stream telemetry (TTFT, TPS, prompt/completion tokens)");
     println!(
@@ -193,8 +227,8 @@ pub fn print_help() {
     println!(
         "    • scratchpad              Compaction-immune working memory & hypothesis checklist"
     );
-    println!("    • web_search              High-speed DuckDuckGo web search");
-    println!("    • fetch_page              HTML-to-Markdown distillation engine (web_scout)");
+    println!("    • web_search              Web search (DuckDuckGo, local SearXNG :8888 / SILO_SEARXNG_URL, Wikipedia)");
+    println!("    • fetch_page              HTML-to-Markdown & BM25 RAG distillation (with curl fallback)");
     println!("    • arxiv_search            Academic paper discovery on arXiv");
     println!(
         "    • fetch_arxiv_paper       Full-text arXiv paper retrieval into local BM25 RAG index"
@@ -211,25 +245,32 @@ pub fn print_help() {
     );
     println!("    • record_contradiction    Structured conflict & dialectic matrix tracking");
     println!("    • query_research_board    BM25 search over recorded findings, contradictions & gaps");
+    println!("    • spawn_subagent          Delegate an isolated task to a worker/coder/verifier subagent");
     println!();
     println!("EXAMPLES:");
     println!("    # 1. Launch privacy-first desktop UI (default):");
     println!("    {bin_basename}");
     println!();
-    println!("    # 2. Run 30-step deep research with local Inkling/llama-server:");
-    println!("    {bin_basename} --deep \"Stateful DPI evasion mechanisms\" --url http://127.0.0.1:8085 --model \"Inkling-2-Mini\" --steps 30 -v");
+    println!("    # 2. Run deep research with SearXNG/web + Markdown export:");
+    println!("    {bin_basename} --deep \"Stateful DPI evasion mechanisms\" --url http://127.0.0.1:8086 --ctx 32768 --effort high -o report.md -v");
     println!();
-    println!("    # 3. Code review / audit turn with tools:");
+    println!("    # 3. Persistent Manager + Coder/Verifier subagents:");
+    println!("    {bin_basename} --persistent -p \"Build and test an INI parser crate in /tmp/ini\" --url http://127.0.0.1:8086 --ctx 32768 -v");
+    println!();
+    println!("    # 4. Code review / audit turn with tools:");
     println!("    {bin_basename} --prompt \"Audit src/engine/mod.rs for memory safety and lock contention\" -v");
     println!();
-    println!("    # 4. Immediate Python numerical verification:");
+    println!("    # 5. Immediate Python numerical verification:");
     println!("    {bin_basename} --eval \"import math; print('BDP:', 1e9 * 0.05 / 8 / 1024 / 1024, 'MB')\"");
     println!();
-    println!("    # 5. Run tool diagnostics smoke test:");
-    println!("    {bin_basename} --test-tools --url http://127.0.0.1:8085");
+    println!("    # 6. Run tool diagnostics smoke test:");
+    println!("    {bin_basename} --test-tools --url http://127.0.0.1:8086");
     println!();
-    println!("    # 6. Start MCP stdio server for Claude / external agents:");
+    println!("    # 7. Start MCP stdio server for Claude / external agents:");
     println!("    {bin_basename} --mcp");
+    println!();
+    println!("ENVIRONMENT VARIABLES:");
+    println!("    SILO_SEARXNG_URL          Optional SearXNG endpoint (defaults to probing http://127.0.0.1:8888)");
     println!();
     println!("CONFIGURATION & VAULT PATHS:");
     println!("    Config:  ~/.silo/config.json");
@@ -446,14 +487,20 @@ pub async fn run_agent_session(
     model_override: Option<&str>,
     server_url_override: Option<&str>,
     ctx_override: Option<usize>,
+    max_tokens_override: Option<usize>,
     custom_steps: Option<usize>,
     effort_override: Option<&str>,
     out_path: Option<&str>,
+    persistent: bool,
+    parallel_agents: usize,
+    strict_synthesis: bool,
     verbose: bool,
     no_tools: bool,
 ) {
     let ctx_window = ctx_override.unwrap_or(16384);
-    let max_output = (ctx_window / 4).clamp(1024, 4096);
+    let max_output = max_tokens_override
+        .unwrap_or_else(|| (ctx_window / 2).clamp(4096, 32768))
+        .min(ctx_window.saturating_sub(1024).max(1024));
     let config = crate::app::AppConfig::load();
     let base_url_str = server_url_override
         .map(|s| s.to_string())
@@ -491,7 +538,9 @@ pub async fn run_agent_session(
     println!("  Silo Headless Session");
     println!(
         "  Mode:  {}",
-        if is_deep {
+        if persistent {
+            "🧠 PERSISTENT MANAGER + SUBAGENTS"
+        } else if is_deep {
             "🔬 DEEP RESEARCH"
         } else {
             "💬 STANDARD CHAT"
@@ -525,6 +574,8 @@ pub async fn run_agent_session(
         custom_steps,
     );
     agent_cfg.reasoning_effort = effort_override.map(|s| s.to_string());
+    agent_cfg.subagent_concurrency = parallel_agents.max(1);
+    agent_cfg.strict_synthesis = strict_synthesis;
     let lower_q = query.to_lowercase();
     agent_cfg.initial_forced_tool = if lower_q.starts_with("/calc") {
         Some("execute_python".to_string())
@@ -537,8 +588,13 @@ pub async fn run_agent_session(
     let (tx, mut rx) = unbounded_channel();
     let cancel_token = CancellationToken::new();
 
+    let query_owned = query.to_string();
     tokio::spawn(async move {
-        run_agent_loop(messages, agent_cfg, tx, cancel_token).await;
+        if persistent {
+            crate::engine::run_persistent_loop(&query_owned, agent_cfg, 4, tx, cancel_token).await;
+        } else {
+            run_agent_loop(messages, agent_cfg, tx, cancel_token).await;
+        }
     });
 
     let mut live_content = String::new();

@@ -69,6 +69,12 @@ pub struct AgentConfig {
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub reasoning_effort: Option<String>,
+    pub subagent_concurrency: usize,
+    pub max_subagent_depth: usize,
+    pub read_only_tools_only: bool,
+    pub current_depth: usize,
+    pub strict_synthesis: bool,
+    pub build_phase_steps: usize,
 }
 
 impl AgentConfig {
@@ -99,6 +105,12 @@ impl AgentConfig {
             temperature: None,
             top_p: None,
             reasoning_effort: None,
+            subagent_concurrency: 1,
+            max_subagent_depth: 2,
+            read_only_tools_only: false,
+            current_depth: 0,
+            strict_synthesis: false,
+            build_phase_steps: if is_deep { 12 } else { 0 },
         }
     }
 }
@@ -214,6 +226,8 @@ pub fn format_tool_instruction(
         format!("Research Board Update:\n{}\n\n[DEEP RESEARCH GUIDANCE]: Working memory updated. Continue investigating remaining subtopics, probe for contradictions, or synthesize the final dossier if all key areas are verified.", out)
     } else if tool_name == "query_research_board" {
         format!("Research Board Search Results:\n{}\n\n[DEEP RESEARCH GUIDANCE]: Retrieved matching evidence from your Research Board. Incorporate these verified facts into your analysis or synthesis.{}", out, suffix)
+    } else if tool_name == "spawn_subagent" {
+        format!("Subagent Execution Report:\n{}\n\n[COORDINATOR GUIDANCE]: Review the subagent report, verify claims or delegate follow-up work if needed, and update your scratchpad checklist.{}", out, suffix)
     } else if tool_name == "execute_python" || tool_name == "python" {
         if is_deep {
             format!("Python Execution Result:\n{}\n\n[DEEP RESEARCH GUIDANCE]: Computation complete. Record verified numbers via `record_finding` or incorporate them into your analysis.{}", out, suffix)
@@ -254,6 +268,63 @@ fn process_tool_outcome(
 
 /// Runs the unified autonomous agent loop shared by both headless CLI and egui desktop UI.
 pub async fn run_agent_loop(
+    messages: Vec<ChatMessage>,
+    config: AgentConfig,
+    tx: UnboundedSender<AgentEvent>,
+    cancel_token: CancellationToken,
+) {
+    if crate::engine::subagent::SUBAGENT_CTX
+        .try_with(|_| ())
+        .is_ok()
+    {
+        run_agent_loop_inner(messages, config, tx, cancel_token).await;
+    } else {
+        let sub_ctx = crate::engine::subagent::SubagentContext {
+            base_url: config.base_url.clone(),
+            api_key: config.api_key.clone(),
+            model: config.model.clone(),
+            system_prompt: config.system_prompt.clone(),
+            context_config: config.context_config.clone(),
+            depth: config.current_depth,
+            max_depth: config.max_subagent_depth,
+            read_only_mode: config.read_only_tools_only,
+            concurrency: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(
+                config.subagent_concurrency.max(1),
+            )),
+            sequential_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            tx: tx.clone(),
+            cancel_token: cancel_token.clone(),
+        };
+        crate::engine::subagent::with_subagent_context(
+            sub_ctx,
+            run_agent_loop_inner(messages, config, tx, cancel_token),
+        )
+        .await;
+    }
+}
+
+fn is_network_search_tool(name: &str) -> bool {
+    matches!(
+        name.to_lowercase().as_str(),
+        "web_search"
+            | "search"
+            | "duckduckgo_search"
+            | "google_search"
+            | "arxiv_search"
+            | "arxiv"
+            | "search_arxiv"
+            | "fetch_page"
+            | "fetch"
+            | "read_url"
+            | "web_fetch"
+            | "fetch_arxiv_paper"
+            | "fetch_arxiv"
+            | "arxiv_paper"
+            | "read_arxiv_paper"
+    )
+}
+
+async fn run_agent_loop_inner(
     mut messages: Vec<ChatMessage>,
     config: AgentConfig,
     tx: UnboundedSender<AgentEvent>,
@@ -263,25 +334,72 @@ pub async fn run_agent_loop(
     let mut call_counts: HashMap<(String, String), usize> = HashMap::new();
     let mut failed_counts: HashMap<(String, String), usize> = HashMap::new();
     let mut step = 0usize;
+    let mut build_steps_used = 0usize;
     let mut empty_recovery_count = 0usize;
+    let hard_step_limit = if config.is_deep && !config.strict_synthesis {
+        config.max_tool_steps + config.build_phase_steps
+    } else {
+        config.max_tool_steps
+    };
 
-    while step <= config.max_tool_steps {
+    while step <= hard_step_limit {
         if cancel_token.is_cancelled() {
             let _ = tx.send(AgentEvent::Cancelled);
             return;
         }
 
         step += 1;
-        let is_synthesis_phase =
+        let search_exhausted =
             config.is_deep && (step >= config.max_tool_steps || fetch_count >= config.max_fetches);
-        let enable_tools = config.enable_tools && !is_synthesis_phase;
+        let is_strict_synthesis =
+            search_exhausted && (config.strict_synthesis || build_steps_used >= config.build_phase_steps);
+        let is_build_phase = search_exhausted && !is_strict_synthesis;
+        let enable_tools = config.enable_tools && !is_strict_synthesis;
 
-        if is_synthesis_phase
+        if is_build_phase {
+            build_steps_used += 1;
+            if !messages
+                .iter()
+                .any(|m| m.content.contains("[BUILD & SYNTHESIS PHASE]"))
+            {
+                let evidence = crate::engine::get_global_evidence_dossier_for_ctx(
+                    config.context_config.context_window_tokens,
+                    config.context_config.max_output_tokens,
+                );
+                let remaining_build = config.build_phase_steps.saturating_sub(build_steps_used) + 1;
+                let phase_msg_text = if !evidence.is_empty() {
+                    format!(
+                        "[BUILD & SYNTHESIS PHASE]: Web/arXiv search tools are now CLOSED, but local tools (`write_file`, `edit_file`, `read_file`, `execute_python`, `query_research_board`) remain ENABLED for up to {} steps. Save any requested files/artifacts now, or reply directly without tool calls to deliver your final report:\n\n{}",
+                        remaining_build, evidence
+                    )
+                } else {
+                    format!(
+                        "[BUILD & SYNTHESIS PHASE]: Web/arXiv search tools are now CLOSED, while local tools (`write_file`, `edit_file`, `read_file`, `execute_python`, `query_research_board`) remain ENABLED for up to {} steps. Save any requested files/artifacts now, or reply directly without tool calls to finish.",
+                        remaining_build
+                    )
+                };
+                let phase_msg = ChatMessage::user(&phase_msg_text);
+                messages.push(phase_msg.clone());
+                let _ = tx.send(AgentEvent::Notice(format!(
+                    "[Build Phase]: Search closed; local write/edit/verify tools remain active for {} step(s).",
+                    remaining_build
+                )));
+                let _ = tx.send(AgentEvent::EvidenceBoardInjected {
+                    chars: phase_msg.content.len(),
+                    system_message: phase_msg,
+                });
+            }
+        }
+
+        if is_strict_synthesis
             && !messages
                 .iter()
                 .any(|m| m.content.contains("[SYNTHESIS MANDATE]"))
         {
-            let evidence = crate::engine::get_global_evidence_dossier();
+            let evidence = crate::engine::get_global_evidence_dossier_for_ctx(
+                config.context_config.context_window_tokens,
+                config.context_config.max_output_tokens,
+            );
             let mandate = if !evidence.is_empty() {
                 format!(
                     "[SYNTHESIS MANDATE]: Research phase complete and all tools are now DISABLED (do NOT invoke `query_research_board` or any other tool). Synthesize your exhaustive, publication-grade technical dossier with detailed architectural mechanics, code-level pitfalls, contradiction analysis, and full citations based on your evidence board:\n\n{}",
@@ -299,7 +417,7 @@ pub async fn run_agent_loop(
 
         let _ = tx.send(AgentEvent::StepStarted {
             step,
-            max_steps: config.max_tool_steps,
+            max_steps: hard_step_limit,
             enable_tools,
         });
 
@@ -445,7 +563,7 @@ pub async fn run_agent_loop(
                 continue;
             }
 
-            let is_synthesis_deferral = is_synthesis_phase
+            let is_synthesis_deferral = is_strict_synthesis
                 && content.len() < 600
                 && (content.contains("need more granular")
                     || content.contains("Executing targeted queries")
@@ -483,7 +601,10 @@ pub async fn run_agent_loop(
                                 "[Agentic Nudge]: Model concluded reasoning without emitting text. Nudging for final synthesis...".to_string(),
                             ));
                             let asst = ChatMessage::assistant("*(Completed reasoning)*", thinking.clone());
-                            let evidence = crate::engine::get_global_evidence_dossier();
+                            let evidence = crate::engine::get_global_evidence_dossier_for_ctx(
+                config.context_config.context_window_tokens,
+                config.context_config.max_output_tokens,
+            );
                             let prompt = if !evidence.is_empty() {
                                 format!("[DEEP RESEARCH INSTRUCTION]: You completed your investigation. Now synthesize your exhaustive publication-grade technical dossier with full technical depth and citations, incorporating your evidence board:\n\n{}", evidence)
                             } else {
@@ -543,7 +664,10 @@ pub async fn run_agent_loop(
 
             if tool_calls.is_empty() {
                 if config.is_deep {
-                    let evidence = crate::engine::get_global_evidence_dossier();
+                    let evidence = crate::engine::get_global_evidence_dossier_for_ctx(
+                config.context_config.context_window_tokens,
+                config.context_config.max_output_tokens,
+            );
                     if !evidence.is_empty()
                         && !messages
                             .iter()
@@ -594,10 +718,18 @@ pub async fn run_agent_loop(
                 return;
             }
 
-            let is_ro = is_read_only_tool(&tool_calls[idx].name);
+            let can_parallel = |name: &str| -> bool {
+                if name.eq_ignore_ascii_case("spawn_subagent") {
+                    config.subagent_concurrency > 1
+                } else {
+                    is_read_only_tool(name)
+                }
+            };
+
+            let is_ro = can_parallel(&tool_calls[idx].name);
             let mut batch = Vec::new();
             if is_ro {
-                while idx < tool_calls.len() && is_read_only_tool(&tool_calls[idx].name) {
+                while idx < tool_calls.len() && can_parallel(&tool_calls[idx].name) {
                     batch.push(&tool_calls[idx]);
                     idx += 1;
                 }
@@ -614,18 +746,27 @@ pub async fn run_agent_loop(
             });
 
             if is_parallel {
-                let mut handles = Vec::new();
-                for tc in &batch {
+                let futs = batch.iter().map(|tc| {
                     let name = tc.name.clone();
                     let args = tc.arguments.clone();
                     let id = tc.id.clone();
-                    handles.push(tokio::spawn(async move {
-                        let (ok, out) = execute_tool(&name, &args).await;
+                    async move {
+                        let (ok, out) = if is_build_phase && is_network_search_tool(&name) {
+                            (
+                                false,
+                                format!(
+                                    "Tool '{}' is closed in Build & Synthesis phase. Use write_file, edit_file, read_file, execute_python, or query_research_board.",
+                                    name
+                                ),
+                            )
+                        } else {
+                            execute_tool(&name, &args).await
+                        };
                         (id, name, args, ok, out)
-                    }));
-                }
-                for handle in handles {
-                    if let Ok((id, name, args, ok, out)) = handle.await {
+                    }
+                });
+                let results = futures_util::future::join_all(futs).await;
+                for (id, name, args, ok, out) in results {
                         let key = (name.clone(), args.trim().to_string());
                         let total = call_counts.entry(key.clone()).or_insert(0);
                         *total += 1;
@@ -671,11 +812,20 @@ pub async fn run_agent_loop(
                                 system_message: loop_msg,
                             });
                         }
-                    }
                 }
             } else {
                 let tc = batch[0];
-                let (ok, out) = execute_tool(&tc.name, &tc.arguments).await;
+                let (ok, out) = if is_build_phase && is_network_search_tool(&tc.name) {
+                    (
+                        false,
+                        format!(
+                            "Tool '{}' is closed in Build & Synthesis phase. Use write_file, edit_file, read_file, execute_python, or query_research_board.",
+                            tc.name
+                        ),
+                    )
+                } else {
+                    execute_tool(&tc.name, &tc.arguments).await
+                };
                 let key = (tc.name.clone(), tc.arguments.trim().to_string());
                 let total = call_counts.entry(key.clone()).or_insert(0);
                 *total += 1;

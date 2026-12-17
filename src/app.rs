@@ -24,6 +24,12 @@ pub struct AppConfig {
     pub default_context_window_tokens: usize,
     #[serde(default = "default_app_max_output")]
     pub default_max_output_tokens: usize,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub persistent_mode: bool,
+    #[serde(default = "default_subagent_concurrency")]
+    pub subagent_concurrency: usize,
 }
 
 fn default_app_context_window() -> usize {
@@ -32,6 +38,10 @@ fn default_app_context_window() -> usize {
 
 fn default_app_max_output() -> usize {
     8192
+}
+
+fn default_subagent_concurrency() -> usize {
+    1
 }
 
 impl Default for AppConfig {
@@ -43,6 +53,9 @@ impl Default for AppConfig {
             last_session_id: None,
             default_context_window_tokens: 32768,
             default_max_output_tokens: 8192,
+            reasoning_effort: None,
+            persistent_mode: false,
+            subagent_concurrency: 1,
         }
     }
 }
@@ -218,6 +231,13 @@ pub struct SiloApp {
     pub routing_policy: crate::engine::router::RoutingPolicy,
     pub default_context_window_tokens: usize,
     pub default_max_output_tokens: usize,
+    pub reasoning_effort: Option<String>,
+    pub persistent_mode: bool,
+    pub subagent_concurrency: usize,
+    pub last_prompt_tokens: Option<usize>,
+    pub last_completion_tokens: Option<usize>,
+    pub last_tps: Option<f64>,
+    pub last_ttft_ms: Option<u64>,
 }
 
 impl SiloApp {
@@ -479,6 +499,13 @@ impl SiloApp {
             routing_policy: crate::engine::router::RoutingPolicy::default(),
             default_context_window_tokens: config.default_context_window_tokens,
             default_max_output_tokens: config.default_max_output_tokens,
+            reasoning_effort: config.reasoning_effort,
+            persistent_mode: config.persistent_mode,
+            subagent_concurrency: config.subagent_concurrency.max(1),
+            last_prompt_tokens: None,
+            last_completion_tokens: None,
+            last_tps: None,
+            last_ttft_ms: None,
         }
     }
 
@@ -526,6 +553,9 @@ impl SiloApp {
             last_session_id: self.active_session_id.clone(),
             default_context_window_tokens: self.default_context_window_tokens,
             default_max_output_tokens: self.default_max_output_tokens,
+            reasoning_effort: self.reasoning_effort.clone(),
+            persistent_mode: self.persistent_mode,
+            subagent_concurrency: self.subagent_concurrency.max(1),
         };
         cfg.save();
 
@@ -553,6 +583,10 @@ impl SiloApp {
         self.save_config();
         self.live_content.clear();
         self.live_thinking.clear();
+        self.last_prompt_tokens = None;
+        self.last_completion_tokens = None;
+        self.last_tps = None;
+        self.last_ttft_ms = None;
         self.status_message = "New chat created".to_string();
     }
 
@@ -579,6 +613,10 @@ impl SiloApp {
         self.is_deep_active = self.active_session().is_some_and(|s| s.is_deep_research);
         self.live_content.clear();
         self.live_thinking.clear();
+        self.last_prompt_tokens = None;
+        self.last_completion_tokens = None;
+        self.last_tps = None;
+        self.last_ttft_ms = None;
         self.save_config();
     }
 
@@ -1017,9 +1055,23 @@ impl SiloApp {
             None,
         );
         agent_cfg.initial_forced_tool = forced_tool;
+        agent_cfg.reasoning_effort = self.reasoning_effort.clone();
+        agent_cfg.subagent_concurrency = self.subagent_concurrency.max(1);
+
+        let is_persistent = self.persistent_mode;
+        let persistent_query = messages
+            .iter()
+            .rev()
+            .find(|m| m.role == crate::session::MessageRole::User)
+            .map(|m| m.content.clone())
+            .unwrap_or_default();
 
         self.tokio_handle.spawn(async move {
-            run_agent_loop(messages, agent_cfg, tx, cancel_token).await;
+            if is_persistent && !persistent_query.trim().is_empty() {
+                crate::engine::run_persistent_loop(&persistent_query, agent_cfg, 4, tx, cancel_token).await;
+            } else {
+                run_agent_loop(messages, agent_cfg, tx, cancel_token).await;
+            }
         });
 
         self.status_message = "Generating...".to_string();
@@ -1140,7 +1192,20 @@ impl SiloApp {
                     StreamUpdate::Payload(p) => {
                         self.last_request_payload = Some(p);
                     }
-                    StreamUpdate::Telemetry { ttft_ms, tps, .. } => {
+                    StreamUpdate::Telemetry {
+                        ttft_ms,
+                        tps,
+                        prompt_tokens,
+                        completion_tokens,
+                    } => {
+                        self.last_ttft_ms = Some(ttft_ms);
+                        self.last_tps = Some(tps);
+                        if prompt_tokens.is_some() {
+                            self.last_prompt_tokens = prompt_tokens.map(|x| x as usize);
+                        }
+                        if completion_tokens.is_some() {
+                            self.last_completion_tokens = completion_tokens.map(|x| x as usize);
+                        }
                         let policy = self.routing_policy.clone();
                         if let Some(sess) = self.active_session_mut() {
                             let pinned = sess
@@ -2076,6 +2141,140 @@ impl eframe::App for SiloApp {
                             );
                             if deep_btn.clicked() {
                                 toggle_deep = true;
+                            }
+
+                            ui.add_space(4.0);
+
+                            // Persistent Manager + Subagents toggle
+                            let is_pers = self.persistent_mode;
+                            let pers_btn = ui.add(
+                                egui::Button::new(
+                                    RichText::new(if is_pers { "Persistent: ON" } else { "Persistent" })
+                                        .color(if is_pers {
+                                            Color32::from_rgb(56, 189, 248)
+                                        } else {
+                                            Color32::from_rgb(148, 163, 184)
+                                        })
+                                        .size(11.5),
+                                )
+                                .fill(if is_pers {
+                                    Color32::from_rgb(16, 30, 46)
+                                } else {
+                                    Color32::from_rgb(16, 20, 28)
+                                })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if is_pers {
+                                        Color32::from_rgb(56, 189, 248)
+                                    } else {
+                                        Color32::from_rgb(28, 36, 50)
+                                    },
+                                ))
+                                .rounding(Rounding::same(5.0)),
+                            )
+                            .on_hover_text("Manager/Worker/Verifier persistent loop using isolated subagents");
+                            if pers_btn.clicked() {
+                                self.persistent_mode = !self.persistent_mode;
+                                self.save_config();
+                            }
+
+                            ui.add_space(4.0);
+
+                            // Reasoning Effort selector
+                            let effort_label = match self.reasoning_effort.as_deref() {
+                                Some("off") => "Effort: Off",
+                                Some("low") => "Effort: Low",
+                                Some("high") => "Effort: High",
+                                Some("xhigh") => "Effort: XHigh",
+                                _ => "Effort: Auto",
+                            };
+                            let prev_effort = self.reasoning_effort.clone();
+                            egui::ComboBox::from_id_salt("top_bar_effort_combo")
+                                .selected_text(
+                                    RichText::new(effort_label)
+                                        .color(Color32::from_rgb(203, 213, 225))
+                                        .size(11.5),
+                                )
+                                .width(92.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.reasoning_effort, None, "Auto (Default)");
+                                    ui.selectable_value(&mut self.reasoning_effort, Some("off".to_string()), "Off");
+                                    ui.selectable_value(&mut self.reasoning_effort, Some("low".to_string()), "Low");
+                                    ui.selectable_value(&mut self.reasoning_effort, Some("high".to_string()), "High");
+                                    ui.selectable_value(&mut self.reasoning_effort, Some("xhigh".to_string()), "XHigh");
+                                });
+                            if self.reasoning_effort != prev_effort {
+                                self.save_config();
+                            }
+
+                            ui.add_space(4.0);
+
+                            // Live Context Usage Tracker
+                            if let Some(sess) = self.active_session() {
+                                let ctx_max = sess.context_config.context_window_tokens.max(1);
+                                let est_tokens: usize = sess
+                                    .messages
+                                    .iter()
+                                    .map(|m| m.content.len() / 4 + 12)
+                                    .sum();
+                                let (used_tok, is_exact) = match self.last_prompt_tokens {
+                                    Some(pt) => (pt + self.last_completion_tokens.unwrap_or(0), true),
+                                    None => (est_tokens, false),
+                                };
+                                let pct = ((used_tok as f32 / ctx_max as f32) * 100.0).min(100.0);
+                                let ctx_color = if pct >= 85.0 {
+                                    Color32::from_rgb(248, 113, 113)
+                                } else if pct >= 65.0 {
+                                    Color32::from_rgb(251, 191, 36)
+                                } else {
+                                    Color32::from_rgb(52, 211, 153)
+                                };
+                                let fmt_k = |n: usize| -> String {
+                                    if n >= 1000 {
+                                        format!("{:.1}k", n as f32 / 1000.0)
+                                    } else {
+                                        n.to_string()
+                                    }
+                                };
+                                let prefix = if is_exact { "" } else { "~" };
+                                let ctx_text = format!(
+                                    "Ctx: {}{}/{} ({:.0}%)",
+                                    prefix,
+                                    fmt_k(used_tok),
+                                    fmt_k(ctx_max),
+                                    pct
+                                );
+                                let hover = format!(
+                                    "{}: {} / {} tokens ({:.1}%)\nLast completion: {} tok | TPS: {} | TTFT: {} ms\nSubagent concurrency: {} ({})\nClick to open Context settings",
+                                    if is_exact { "Server-reported context" } else { "Estimated context" },
+                                    used_tok,
+                                    ctx_max,
+                                    pct,
+                                    self.last_completion_tokens
+                                        .map(|x| x.to_string())
+                                        .unwrap_or_else(|| "N/A".to_string()),
+                                    self.last_tps
+                                        .map(|t| format!("{:.1} tok/s", t))
+                                        .unwrap_or_else(|| "N/A".to_string()),
+                                    self.last_ttft_ms
+                                        .map(|ms| ms.to_string())
+                                        .unwrap_or_else(|| "N/A".to_string()),
+                                    self.subagent_concurrency,
+                                    if self.subagent_concurrency <= 1 { "Sequential" } else { "Parallel + auto-fallback" }
+                                );
+                                let ctx_pill = ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(ctx_text).color(ctx_color).monospace().size(11.0),
+                                        )
+                                        .fill(Color32::from_rgb(14, 18, 26))
+                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(28, 36, 50)))
+                                        .rounding(Rounding::same(5.0)),
+                                    )
+                                    .on_hover_text(hover);
+                                if ctx_pill.clicked() {
+                                    toggle_ctx_settings = true;
+                                }
                             }
 
                             ui.add_space(8.0);
@@ -3392,6 +3591,7 @@ impl eframe::App for SiloApp {
                                         });
                                     }
                                     SettingsTab::Context => {
+                                        let mut selected_conc = self.subagent_concurrency;
                                         if let Some(sess) = self.active_session_mut() {
                                             ui.label(
                                                 RichText::new("Control or spoof the host environment, timestamps, and system data exposed to the neural network for this dialogue.")
@@ -3682,6 +3882,27 @@ impl eframe::App for SiloApp {
                                                             save_needed = true;
                                                         }
                                                     });
+
+                                                    ui.add_space(10.0);
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Subagent Concurrency:");
+                                                        for (n, label) in [
+                                                            (1usize, "1 (Sequential)"),
+                                                            (2usize, "2 (Parallel)"),
+                                                            (3usize, "3"),
+                                                            (4usize, "4"),
+                                                        ] {
+                                                            let active = selected_conc == n;
+                                                            if ui.selectable_label(active, label).clicked() {
+                                                                selected_conc = n;
+                                                            }
+                                                        }
+                                                    });
+                                                    ui.label(
+                                                        RichText::new("Sequential (1) is recommended for single-GPU local inference; >1 auto-falls back to 1 if the server rejects parallel slots.")
+                                                            .color(Color32::from_rgb(100, 116, 139))
+                                                            .size(11.0),
+                                                    );
                                                 });
 
                                             ui.add_space(8.0);
@@ -3715,6 +3936,10 @@ impl eframe::App for SiloApp {
                                             }
                                         } else {
                                             ui.label(RichText::new("No active session selected.").color(Color32::GRAY));
+                                        }
+                                        if selected_conc != self.subagent_concurrency {
+                                            self.subagent_concurrency = selected_conc;
+                                            self.save_config();
                                         }
                                     }
                                     SettingsTab::Vault => {

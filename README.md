@@ -22,37 +22,44 @@ Unlike conventional clients that store full prompt histories, confidential code,
  * *Machine Key Mode (Default):* High-security transparent local key stored with restricted user permissions (`~/.silo/silo.key`). Instant startup with zero password prompts, yet 100% encrypted on disk.
  * *Master Passphrase Mode:* Optional Argon2id key derivation. Silo locks down on startup with a minimalist master password prompt.
 
-### 2. Autonomous Multi-Turn Deep Research
-Silo features a native, iterative deep research loop:
-* **Native Web Search:** Fast, zero-dependency DuckDuckGo Lite search in pure Rust.
-* **Document Distillation:** Clean HTML content extraction, stripping ads, boilerplate, and navigation menus.
-* **Recursive Synthesis:** The model queries, reads source pages, tests hypotheses in Python, and formulates exhaustive technical dossiers with exact citations.
+### 2. Autonomous Multi-Turn Deep Research & Build Phase
+Silo features a native, iterative deep research loop backed by an encrypted in-RAM Research Board:
+* **Resilient Web & Academic Search:** Supports DuckDuckGo, local/self-hosted **SearXNG** (`http://127.0.0.1:8888` or `SILO_SEARXNG_URL`), Wikipedia API, `arxiv_search`, and full-text `fetch_arxiv_paper` ingestion, with OpenAlex/CrossRef academic fallbacks isolated from polluting general research boards.
+* **Document Distillation & BM25 RAG:** Clean HTML-to-Markdown extraction (with `reqwest` + `curl` fallback) and deterministic in-memory BM25 chunk ranking (`fetch_page`, `query_research_board`).
+* **Phase-Gated Build & Synthesis:** When search budgets conclude in `--deep`, network search tools close while local tools (`write_file`, `edit_file`, `read_file`, `execute_python`, `query_research_board`) remain open so the model can save multi-file artifacts (HTML/CSS, scripts, reports) before finishing. Use `--strict-synthesis` for the legacy immediate `tools: false` synthesis step.
+* **Adaptive Evidence Board:** Scales the synthesis dossier budget to the active context window (`24–120 KB`), compacting verbose details while preserving all finding claims, sources, and contradictions.
 
-### 3. Deterministic Tool Execution
-* **Python Sandbox:** Direct execution of mathematical proofs, data transformations, and algorithm checks.
-* **Shell Diagnostics:** Controlled shell command execution for host environment inspection and build diagnosis.
-* **Filesystem & Code Workspace:** Precise tools (`read_file`, `write_file`, `edit_file`, `search_files`) with exact line-range slicing for safe, low-context agentic code navigation.
+### 3. Isolated Subagents & Persistent Manager Mode
+* **`spawn_subagent`:** Any agent can delegate focused coding, research, or read-only verification (`verifier` defaults to `read_only=true`) to subagents with isolated `task_local` scratchpads and Research Boards.
+* **Sequential-First with Auto-Fallback:** Runs subagents sequentially (`--parallel-agents 1`) by default to avoid saturating single-GPU KV/prefix caches; `--parallel-agents N` enables concurrent execution with automatic fallback to sequential if the server rejects parallel slots.
+* **Persistent Manager Loop (`--persistent` / GUI toggle):** Orchestrates a Manager -> Worker -> Verifier cycle against a persistent scratchpad checklist until all items are verified (`[x]`).
 
-### 4. Agent Skills & In-RAM Memory Bridge
+### 4. Deterministic Tool Execution
+* **Python Sandbox:** Direct execution of mathematical proofs, data transformations, and algorithm checks (`execute_python`).
+* **Shell Diagnostics:** Controlled shell command execution for host environment inspection and build diagnosis (`run_command`).
+* **Filesystem & Code Workspace:** Precise tools (`read_file`, `write_file`, `edit_file`, `search_files`, `list_dir`) with exact line-range slicing and loop detection for repeated failing calls.
+
+### 5. Agent Skills & In-RAM Memory Bridge
 * **Dynamic Skill Discovery:** Drop any directory conforming to the Agent Skills specification (`SKILL.md`) into `skills/`. Silo discovers manifests dynamically and exposes tools to the model via isolated `uv run` subruntimes.
 * **Zero-Leak In-RAM Bridge:** When external CLI tools (Python, OpenCV, Playwright) require filesystem paths for decrypted vault attachments, Silo allocates volatile buffers backed by Win32 `FILE_ATTRIBUTE_TEMPORARY` or Linux `/dev/shm`. Pages are kept in physical RAM and bypass persistent disk storage.
 * **RAII Zeroization:** Temporary buffers are cryptographically overwritten with zeroes on `Drop` before file unlinking.
 * **Automatic Artifact Ingestion:** Generated report files (e.g. `-> <artifact>.md`) are automatically detected, read, and appended directly to the tool response.
 
-### 5. Context & Environment Governor
-Prevent LLMs from hallucinating temporal markers or inferring sensitive host metadata:
-* **System Prompt Control:** Disable or override system instructions per session.
-* **Temporal Anchor:** Freeze or spoof date/time exposed to the model.
-* **Host Masking:** Spoof OS, architecture, current directory, or user paths to keep proprietary project structures confidential.
+### 6. Context Governor, Effort & Live Telemetry
+Prevent LLMs from hallucinating temporal markers or overflowing limited VRAM context:
+* **Live Context Tracker & Effort Selector:** GUI top bar displays real-time context utilization (`Ctx: used/max (%)`), TPS/TTFT telemetry, `Effort` override (`Auto`, `Off`, `Low`, `High`, `XHigh`), and `Persistent` / `Deep` toggles.
+* **Context-Adaptive Compaction:** Selective tool-output compaction at 70% watermark while keeping the `scratchpad` 100% immune to compaction.
+* **System Prompt Control & Host Masking:** Disable/override system instructions, freeze date/time, or spoof OS/arch/cwd/home paths per session.
 
-### 6. Multi-Host & Engine Agnostic
+### 7. Multi-Host & Engine Agnostic
 Silo is decoupled from any single runtime. Connect to any local or remote OpenAI-compatible host with a single click:
-* **Local Engines:** Native presets for **LM Studio** (`:1234`), **llama.cpp server** (`:8080`), **Ollama** (`:11434`), and **vLLM** (`:8000`).
+* **Local Engines:** Works with **PolyStrata** (`:8086`), **LM Studio** (`:1234`), **llama.cpp server** (`:8080`/`8085`), **Ollama** (`:11434`), and **vLLM** (`:8000`).
 * **Cloud & Remote Endpoints:** Full support for custom hosts (e.g. OpenRouter, DeepSeek, Groq) with optional Bearer token authorization.
 * **Dynamic Model Switching:** Automatically discovers loaded models and available checkpoints across hosts.
 
-### 7. Native Performance
+### 8. Native Performance
 * **Pure Rust:** Zero JavaScript, zero WebKit, zero Electron.
+* **Unicode-Safe Input:** Custom Unicode word-boundary handling (`Ctrl+Backspace`, navigation, double-click selection) for Cyrillic and non-ASCII scripts.
 * **Async Concurrency:** Non-blocking streaming pipeline via `tokio` mpsc channels and cancellation tokens.
 * **Visuals:** Dark, modern design inspired by Linear and Raycast, featuring custom typography (Inter font stack) and syntax-highlighted code blocks with one-click copy.
 
@@ -121,20 +128,28 @@ Within the chat interface, trigger specialized agentic execution loops via prefi
 * `/calc [code]` - Run deterministic Python calculations and proofs in the sandbox.
 * `/run [command]` - Execute host shell diagnostics and compiler commands.
 
-### Headless CLI Diagnostics
+### Headless CLI & MCP Server
 
-Silo can also be used as a headless automation runner or tool tester:
+Silo can also be used as a headless automation runner, MCP stdio server, or tool tester:
 
 ```bash
 # Run tool diagnostics and connectivity check
-cargo run --release -- --headless --test-tools
+silo --test-tools --url http://127.0.0.1:8086
 
-# Autonomous deep research from the command line
-cargo run --release -- --headless --deep "Explain cache-line bouncing in x86_64 SMP"
+# Autonomous deep research with context, effort, and Markdown report export
+silo --deep "Explain cache-line bouncing in x86_64 SMP" --ctx 32768 --effort high -o report.md -v
+
+# Persistent Manager + Coder/Verifier subagents
+silo --persistent -p "Build and test a zero-copy INI parser in /tmp/ini" --ctx 32768 --effort low -v
 
 # Direct python evaluation via sandbox
-cargo run --release -- --headless --eval "import math; print(math.erf(1.0))"
+silo --eval "import math; print(math.erf(1.0))"
+
+# Start MCP stdio server
+silo --mcp
 ```
+
+Run `silo --help` for all options (`--max-tokens`, `--parallel-agents`, `--strict-synthesis`, `--no-tools`, `--steps`, etc.).
 
 ---
 

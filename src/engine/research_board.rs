@@ -189,29 +189,54 @@ impl ResearchBoard {
 
 static ACTIVE_RESEARCH_BOARD: RwLock<Option<ResearchBoard>> = RwLock::new(None);
 
-pub fn init_global_research_board(topic: &str) {
-    if let Ok(mut lock) = ACTIVE_RESEARCH_BOARD.write() {
-        *lock = Some(ResearchBoard::new(topic));
+tokio::task_local! {
+    static TASK_RESEARCH_BOARD: std::sync::Arc<RwLock<Option<ResearchBoard>>>;
+}
+
+/// Execute `f` with an isolated task-local ResearchBoard (for subagents / persistent sessions).
+pub async fn with_task_research_board<F, R>(initial: Option<ResearchBoard>, f: F) -> R
+where
+    F: std::future::Future<Output = R>,
+{
+    let cell = std::sync::Arc::new(RwLock::new(initial));
+    TASK_RESEARCH_BOARD.scope(cell, f).await
+}
+
+fn with_board_read<R>(f: impl FnOnce(&Option<ResearchBoard>) -> R) -> Option<R> {
+    if let Ok(cell) = TASK_RESEARCH_BOARD.try_with(|c| c.clone()) {
+        return cell.read().ok().map(|g| f(&*g));
     }
+    ACTIVE_RESEARCH_BOARD.read().ok().map(|g| f(&*g))
+}
+
+fn with_board_write<R>(f: impl FnOnce(&mut Option<ResearchBoard>) -> R) -> Option<R> {
+    if let Ok(cell) = TASK_RESEARCH_BOARD.try_with(|c| c.clone()) {
+        return cell.write().ok().map(|mut g| f(&mut *g));
+    }
+    ACTIVE_RESEARCH_BOARD.write().ok().map(|mut g| f(&mut *g))
+}
+
+pub fn init_global_research_board(topic: &str) {
+    with_board_write(|slot| {
+        *slot = Some(ResearchBoard::new(topic));
+    });
 }
 
 pub fn get_global_board_summary() -> String {
-    if let Ok(lock) = ACTIVE_RESEARCH_BOARD.read() {
-        if let Some(ref board) = *lock {
-            return board.summary_brief();
-        }
-    }
-    String::new()
+    with_board_read(|slot| {
+        slot.as_ref().map(|b| b.summary_brief()).unwrap_or_default()
+    })
+    .unwrap_or_default()
 }
 
 pub fn snapshot_global_research_board() -> Option<ResearchBoard> {
-    ACTIVE_RESEARCH_BOARD.read().ok().and_then(|l| l.clone())
+    with_board_read(|slot| slot.clone()).flatten()
 }
 
 pub fn restore_global_research_board(board: Option<ResearchBoard>) {
-    if let Ok(mut lock) = ACTIVE_RESEARCH_BOARD.write() {
-        *lock = board;
-    }
+    with_board_write(|slot| {
+        *slot = board;
+    });
 }
 
 pub fn query_dossier_bm25(dossier: &str, query: &str) -> String {
@@ -226,39 +251,100 @@ pub fn query_dossier_bm25(dossier: &str, query: &str) -> String {
     }
 }
 
-pub fn format_bounded_dossier(full: String) -> String {
-    if full.len() > 16_000 {
-        let mut end = 16_000;
+pub fn format_bounded_dossier_with_limit(full: String, max_bytes: usize) -> String {
+    if full.len() > max_bytes {
+        let mut end = max_bytes;
         while end > 0 && !full.is_char_boundary(end) {
             end -= 1;
         }
         return format!(
-            "{}\n\n...[Evidence Board truncated at 16 KB from {} KB; tools are disabled for synthesis, so write directly from the verified facts above]...",
+            "{}\n\n...[Evidence Board truncated at {} KB from {} KB; tools are disabled for synthesis, so write directly from the verified facts above]...",
             &full[..end],
+            max_bytes / 1024,
             full.len() / 1024
         );
     }
     full
 }
 
+#[allow(dead_code)]
+pub fn format_bounded_dossier(full: String) -> String {
+    format_bounded_dossier_with_limit(full, 16_000)
+}
+
+impl ResearchBoard {
+    /// Builds a compact evidence dossier when the full dossier exceeds `max_bytes`,
+    /// preserving all findings' claims/sources/caveats and all contradictions.
+    pub fn bounded_evidence_dossier(&self, max_bytes: usize) -> String {
+        let full = self.full_evidence_dossier();
+        if full.len() <= max_bytes {
+            return full;
+        }
+        let mut out = format!("# RESEARCH EVIDENCE BOARD: {}\n\n", self.topic);
+        out.push_str("## Verified & Collected Findings (Compacted for Context Budget)\n");
+        let per_detail_cap = if self.findings.len() > 40 { 220 } else { 400 };
+        for f in &self.findings {
+            let tag = if f.verified { "VERIFIED" } else { "CLAIMED" };
+            let det = if f.details.chars().count() > per_detail_cap {
+                let s: String = f.details.chars().take(per_detail_cap).collect();
+                format!("{}...", s)
+            } else {
+                f.details.clone()
+            };
+            out.push_str(&format!(
+                "### [{}] Finding #{}: {}\n- Source: {}\n- Details: {}\n",
+                tag, f.id, f.claim, f.source, det
+            ));
+            if let Some(ref c) = f.caveats_or_contradiction {
+                out.push_str(&format!("- Caveats: {}\n", c));
+            }
+            out.push('\n');
+        }
+        if !self.contradictions.is_empty() {
+            out.push_str("\n## Technical Contradictions & Differing Perspectives\n");
+            for c in &self.contradictions {
+                out.push_str(&format!(
+                    "### Conflict #{}: {}\n- **Claim A:** {} (Source: {})\n- **Claim B:** {} (Source: {})\n- **Analysis/Resolution:** {}\n\n",
+                    c.id, c.point_of_conflict, c.claim_a, c.source_a, c.claim_b, c.source_b, c.technical_analysis
+                ));
+            }
+        }
+        format_bounded_dossier_with_limit(out, max_bytes)
+    }
+}
+
 pub fn query_global_research_board(query: &str) -> String {
-    let dossier = match ACTIVE_RESEARCH_BOARD.read() {
-        Ok(lock) => match *lock {
-            Some(ref board) => board.full_evidence_dossier(),
-            None => return "Research Board is not initialized for this session.".to_string(),
-        },
-        Err(_) => return "Research Board lock error.".to_string(),
+    let dossier = match with_board_read(|slot| match slot {
+        Some(ref board) => Ok(board.full_evidence_dossier()),
+        None => Err("Research Board is not initialized for this session.".to_string()),
+    }) {
+        Some(Ok(d)) => d,
+        Some(Err(msg)) => return msg,
+        None => return "Research Board lock error.".to_string(),
     };
     query_dossier_bm25(&dossier, query)
 }
 
+pub fn get_global_evidence_dossier_for_ctx(
+    ctx_window_tokens: usize,
+    max_output_tokens: usize,
+) -> String {
+    let budget_bytes = (ctx_window_tokens
+        .saturating_sub(max_output_tokens)
+        .max(4096)
+        * 2)
+    .clamp(24_000, 120_000);
+    with_board_read(|slot| {
+        slot.as_ref()
+            .map(|b| b.bounded_evidence_dossier(budget_bytes))
+            .unwrap_or_default()
+    })
+    .unwrap_or_default()
+}
+
+#[allow(dead_code)]
 pub fn get_global_evidence_dossier() -> String {
-    if let Ok(lock) = ACTIVE_RESEARCH_BOARD.read() {
-        if let Some(ref board) = *lock {
-            return format_bounded_dossier(board.full_evidence_dossier());
-        }
-    }
-    String::new()
+    get_global_evidence_dossier_for_ctx(32_768, 8_192)
 }
 
 pub fn record_finding_to_global_board(
@@ -268,26 +354,26 @@ pub fn record_finding_to_global_board(
     caveats: Option<&str>,
     verified: bool,
 ) -> String {
-    if let Ok(mut lock) = ACTIVE_RESEARCH_BOARD.write() {
-        if let Some(ref mut board) = *lock {
+    with_board_write(|slot| {
+        if let Some(ref mut board) = *slot {
             let id = board.record_finding(source, claim, details, caveats, verified);
-            return format!(
+            format!(
                 "✓ Finding #{} recorded in Research Board.\n{}",
                 id,
                 board.summary_brief()
-            );
+            )
         } else {
             let mut board = ResearchBoard::new("Unassigned Deep Research Session");
             let id = board.record_finding(source, claim, details, caveats, verified);
             let summary = board.summary_brief();
-            *lock = Some(board);
-            return format!(
+            *slot = Some(board);
+            format!(
                 "✓ Finding #{} recorded in new Research Board.\n{}",
                 id, summary
-            );
+            )
         }
-    }
-    "Error: Unable to lock Research Board for write.".to_string()
+    })
+    .unwrap_or_else(|| "Error: Unable to lock Research Board for write.".to_string())
 }
 
 pub fn record_contradiction_to_global_board(
@@ -298,8 +384,8 @@ pub fn record_contradiction_to_global_board(
     source_b: &str,
     analysis: &str,
 ) -> String {
-    if let Ok(mut lock) = ACTIVE_RESEARCH_BOARD.write() {
-        if let Some(ref mut board) = *lock {
+    with_board_write(|slot| {
+        if let Some(ref mut board) = *slot {
             let id = board.record_contradiction(point, claim_a, source_a, claim_b, source_b, analysis);
             return format!(
                 "✓ Contradiction #{} recorded in Research Board.\n{}",
@@ -307,8 +393,9 @@ pub fn record_contradiction_to_global_board(
                 board.summary_brief()
             );
         }
-    }
-    "Error: Unable to lock Research Board for write.".to_string()
+        "Error: Unable to lock Research Board for write.".to_string()
+    })
+    .unwrap_or_else(|| "Error: Unable to lock Research Board for write.".to_string())
 }
 
 
@@ -433,7 +520,11 @@ We present practical laser fault injection against NTT polynomial multiplication
 
         let dossier = format_bounded_dossier(full);
         assert!(dossier.len() <= 16_500);
-        assert!(dossier.contains("truncated at 16 KB"));
+        assert!(dossier.contains("truncated at "));
+
+        let bounded = board.bounded_evidence_dossier(24_000);
+        assert!(bounded.contains("Post-Quantum Kyber-768"));
+        assert!(bounded.contains("Compacted for Context Budget") || bounded.len() <= 24_000);
     }
 }
 
@@ -442,6 +533,13 @@ pub fn auto_ingest_search_results(raw_out: &str) {
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_out) {
         if let Some(arr) = val.as_array() {
             for item in arr.iter().take(3) {
+                if item
+                    .get("academic_fallback")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
                 let title = item.get("title").and_then(|t| t.as_str()).unwrap_or("");
                 let url = item.get("url").and_then(|u| u.as_str()).unwrap_or("");
                 let snippet = item.get("snippet").and_then(|s| s.as_str()).unwrap_or("");

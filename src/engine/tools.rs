@@ -8,31 +8,57 @@ static DDG_BACKOFF_SECS: AtomicU32 = AtomicU32::new(30);
 
 static ACTIVE_SCRATCHPAD: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
 
+tokio::task_local! {
+    static TASK_SCRATCHPAD: std::sync::Arc<std::sync::RwLock<String>>;
+}
+
+/// Run `f` with an isolated task-local scratchpad (for subagents / persistent loops).
+pub async fn with_task_scratchpad<F, R>(initial: String, f: F) -> R
+where
+    F: std::future::Future<Output = R>,
+{
+    let cell = std::sync::Arc::new(std::sync::RwLock::new(initial));
+    TASK_SCRATCHPAD.scope(cell, f).await
+}
+
+fn with_scratchpad_read<R>(f: impl FnOnce(&str) -> R) -> R {
+    if let Ok(cell) = TASK_SCRATCHPAD.try_with(|c| c.clone()) {
+        let g = cell.read().unwrap_or_else(|e| e.into_inner());
+        return f(&g);
+    }
+    let g = ACTIVE_SCRATCHPAD.read().unwrap_or_else(|e| e.into_inner());
+    f(&g)
+}
+
+fn with_scratchpad_write<R>(f: impl FnOnce(&mut String) -> R) -> R {
+    if let Ok(cell) = TASK_SCRATCHPAD.try_with(|c| c.clone()) {
+        let mut g = cell.write().unwrap_or_else(|e| e.into_inner());
+        return f(&mut g);
+    }
+    let mut g = ACTIVE_SCRATCHPAD.write().unwrap_or_else(|e| e.into_inner());
+    f(&mut g)
+}
+
 /// Retrieve a snapshot of the active in-RAM working memory / scratchpad.
 pub fn get_active_scratchpad() -> String {
-    ACTIVE_SCRATCHPAD.read().map(|b| b.clone()).unwrap_or_default()
+    with_scratchpad_read(|s| s.to_string())
 }
 
 /// Reset active in-RAM scratchpad.
 #[allow(dead_code)]
 pub fn clear_active_scratchpad() {
-    if let Ok(mut b) = ACTIVE_SCRATCHPAD.write() {
-        b.clear();
-    }
+    with_scratchpad_write(|s| s.clear());
 }
 
 /// Replace active in-RAM scratchpad with a session's saved state.
 pub fn set_active_scratchpad(content: &str) {
-    if let Ok(mut b) = ACTIVE_SCRATCHPAD.write() {
-        *b = content.to_string();
-    }
+    with_scratchpad_write(|s| {
+        *s = content.to_string();
+    });
 }
 
 pub async fn run_scratchpad(action: &str, content: &str) -> (bool, String) {
-    let mut buf = ACTIVE_SCRATCHPAD
-        .write()
-        .unwrap_or_else(|e| e.into_inner());
-    match action {
+    with_scratchpad_write(|buf| match action {
         "read" => {
             if buf.is_empty() {
                 (true, "(Scratchpad is empty)".to_string())
@@ -56,7 +82,7 @@ pub async fn run_scratchpad(action: &str, content: &str) -> (bool, String) {
             (true, "Scratchpad cleared.".to_string())
         }
         _ => (false, format!("Unknown scratchpad action: {}", action)),
-    }
+    })
 }
 
 pub fn is_ddg_available() -> bool {
@@ -409,31 +435,107 @@ pub async fn run_web_scout_fetch(url: &str, query: Option<&str>) -> (bool, Strin
     }
 
     // Native Rust HTTP fetch fallback if web_scout binary is not in PATH or local directory
+    let ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+    let mut last_err = String::new();
     let client_res = reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
-        .timeout(Duration::from_secs(10))
+        .user_agent(ua)
+        .timeout(Duration::from_secs(15))
         .build();
 
     if let Ok(client) = client_res {
-        if let Ok(resp) = client.get(clean_url).send().await {
-            if resp.status().is_success() {
-                if let Ok(html) = resp.text().await {
-                    let text = strip_html_tags(&html);
-                    let lines: Vec<&str> = text
-                        .lines()
-                        .map(|l| l.trim())
-                        .filter(|l| !l.is_empty())
-                        .collect();
-                    let cleaned_body = lines.join("\n");
-                    if !cleaned_body.trim().is_empty() {
-                        return (true, format_fetch_result(&cleaned_body, query));
+        match client
+            .get(clean_url)
+            .header(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            .header("Accept-Language", "en-US,en;q=0.9,ru;q=0.8")
+            .header("Upgrade-Insecure-Requests", "1")
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    if let Ok(html) = resp.text().await {
+                        let text = strip_html_tags(&html);
+                        let lines: Vec<&str> = text
+                            .lines()
+                            .map(|l| l.trim())
+                            .filter(|l| !l.is_empty())
+                            .collect();
+                        let cleaned_body = lines.join("\n");
+                        if !cleaned_body.trim().is_empty() {
+                            return (true, format_fetch_result(&cleaned_body, query));
+                        }
                     }
+                    last_err = "empty body from HTTP 200".to_string();
+                } else {
+                    last_err = format!("HTTP {}", status);
                 }
+            }
+            Err(e) => {
+                last_err = format!("reqwest error: {}", e);
             }
         }
     }
 
-    (false, format!("Failed to read URL via web_scout: {}", url))
+    // System curl fallback (different TLS fingerprint / HTTP2 behavior helps on strict gov/WAF sites)
+    let mut curl_cmd = Command::new("curl");
+    curl_cmd
+        .args([
+            "-sSL",
+            "--compressed",
+            "--connect-timeout",
+            "5",
+            "--max-time",
+            "15",
+            "-A",
+            ua,
+            "-H",
+            "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "-H",
+            "Accept-Language: en-US,en;q=0.9,ru;q=0.8",
+            clean_url,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        curl_cmd.creation_flags(0x08000000);
+    }
+    if let Ok(mut child) = curl_cmd.spawn() {
+        if let Ok(Ok(status)) = timeout(Duration::from_secs(18), child.wait()).await {
+            let mut buf = Vec::new();
+            if let Some(mut out) = child.stdout.take() {
+                let _ = out.read_to_end(&mut buf).await;
+            }
+            if status.success() && !buf.is_empty() {
+                let html = String::from_utf8_lossy(&buf);
+                let text = strip_html_tags(&html);
+                let lines: Vec<&str> = text
+                    .lines()
+                    .map(|l| l.trim())
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                let cleaned_body = lines.join("\n");
+                if !cleaned_body.trim().is_empty() {
+                    return (true, format_fetch_result(&cleaned_body, query));
+                }
+            } else if last_err.is_empty() {
+                last_err = format!("curl exit {}", status);
+            }
+        }
+    }
+
+    (
+        false,
+        format!(
+            "Failed to fetch URL ({}): {}",
+            if last_err.is_empty() { "unreachable or blocked" } else { &last_err },
+            clean_url
+        ),
+    )
 }
 
 pub fn clean_search_query(raw: &str) -> String {
@@ -1640,40 +1742,42 @@ pub async fn run_web_search(raw_query: &str, limit: usize) -> (bool, String) {
         }
     }
 
-    // 1.5. Optional local/self-hosted SearXNG instance (if SILO_SEARXNG_URL is configured)
-    if let Ok(searx_base) = std::env::var("SILO_SEARXNG_URL") {
-        let searx_base = searx_base.trim().trim_end_matches('/');
-        if !searx_base.is_empty() {
-            if let Ok(client) = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(6))
-                .build()
-            {
-                let url = format!("{}/search", searx_base);
-                if let Ok(resp) = client
-                    .get(&url)
-                    .query(&[("q", query.as_str()), ("format", "json")])
-                    .send()
-                    .await
-                {
-                    if let Ok(json) = resp.json::<serde_json::Value>().await {
-                        if let Some(arr) = json.get("results").and_then(|v| v.as_array()) {
-                            let items: Vec<serde_json::Value> = arr
-                                .iter()
-                                .take(limit)
-                                .map(|r| {
-                                    serde_json::json!({
-                                        "title": r.get("title").and_then(|v| v.as_str()).unwrap_or(""),
-                                        "url": r.get("url").and_then(|v| v.as_str()).unwrap_or(""),
-                                        "snippet": r.get("content").and_then(|v| v.as_str()).unwrap_or(""),
-                                        "source": "searxng"
-                                    })
-                                })
-                                .collect();
-                            if !items.is_empty() {
-                                if let Ok(out) = serde_json::to_string_pretty(&items) {
-                                    return (true, out);
-                                }
-                            }
+    // 1.5. Local/self-hosted SearXNG instance (SILO_SEARXNG_URL or default http://127.0.0.1:8888)
+    let searx_env = std::env::var("SILO_SEARXNG_URL").unwrap_or_default();
+    let searx_candidate = if searx_env.trim().is_empty() {
+        "http://127.0.0.1:8888"
+    } else {
+        searx_env.trim().trim_end_matches('/')
+    };
+    if let Ok(client) = reqwest::Client::builder()
+        .connect_timeout(Duration::from_millis(350))
+        .timeout(Duration::from_secs(6))
+        .build()
+    {
+        let url = format!("{}/search", searx_candidate);
+        if let Ok(resp) = client
+            .get(&url)
+            .query(&[("q", query.as_str()), ("format", "json")])
+            .send()
+            .await
+        {
+            if let Ok(json) = resp.json::<serde_json::Value>().await {
+                if let Some(arr) = json.get("results").and_then(|v| v.as_array()) {
+                    let items: Vec<serde_json::Value> = arr
+                        .iter()
+                        .take(limit)
+                        .map(|r| {
+                            serde_json::json!({
+                                "title": r.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                                "url": r.get("url").and_then(|v| v.as_str()).unwrap_or(""),
+                                "snippet": r.get("content").and_then(|v| v.as_str()).unwrap_or(""),
+                                "source": "searxng"
+                            })
+                        })
+                        .collect();
+                    if !items.is_empty() {
+                        if let Ok(out) = serde_json::to_string_pretty(&items) {
+                            return (true, out);
                         }
                     }
                 }
@@ -1681,21 +1785,42 @@ pub async fn run_web_search(raw_query: &str, limit: usize) -> (bool, String) {
         }
     }
 
-    // 2. Academic & Technical Literature (OpenAlex: 250M+ peer-reviewed papers & preprints - ~600-1000ms)
+    // 2. Wikipedia Search API Fallback (general reference before academic-only DBs)
+    if let Ok(out_wiki) = native_wikipedia_search(&query, limit).await {
+        if out_wiki.starts_with('[') && out_wiki.len() > 2 {
+            return (true, out_wiki);
+        }
+    }
+
+    // 3. Academic & Technical Literature (OpenAlex - fallback only; tagged so ResearchBoard avoids noise)
+    let mark_academic = |raw: String| -> String {
+        if let Ok(mut arr) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) {
+            for item in &mut arr {
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("academic_fallback".to_string(), serde_json::json!(true));
+                }
+            }
+            if let Ok(s) = serde_json::to_string_pretty(&arr) {
+                return s;
+            }
+        }
+        raw
+    };
+
     if let Ok(out_alex) = native_openalex_search(&query, limit).await {
         if out_alex.starts_with('[') && out_alex.len() > 2 {
-            return (true, out_alex);
+            return (true, mark_academic(out_alex));
         }
     }
     if !simplified.is_empty() && simplified != query {
         if let Ok(out_alex) = native_openalex_search(&simplified, limit).await {
             if out_alex.starts_with('[') && out_alex.len() > 2 {
-                return (true, out_alex);
+                return (true, mark_academic(out_alex));
             }
         }
     }
 
-    // 2b. Specific technical domain anchor on OpenAlex
+    // 3b. Specific technical domain anchor on OpenAlex
     let q_words: Vec<&str> = query.split_whitespace().collect();
     if q_words.len() > 1 {
         for w in &q_words {
@@ -1703,24 +1828,17 @@ pub async fn run_web_search(raw_query: &str, limit: usize) -> (bool, String) {
             if clean_w.len() >= 7 && !clean_w.eq_ignore_ascii_case("attack") && !clean_w.eq_ignore_ascii_case("timing") && !clean_w.eq_ignore_ascii_case("vulnerability") {
                 if let Ok(out_anchor) = native_openalex_search(clean_w, limit).await {
                     if out_anchor.starts_with('[') && out_anchor.len() > 2 {
-                        return (true, out_anchor);
+                        return (true, mark_academic(out_anchor));
                     }
                 }
             }
         }
     }
 
-    // 3. CrossRef Academic Metadata Fallback (~600ms)
+    // 4. CrossRef Academic Metadata Fallback (~600ms)
     if let Ok(out_cross) = native_crossref_search(&query, limit).await {
         if out_cross.starts_with('[') && out_cross.len() > 2 {
-            return (true, out_cross);
-        }
-    }
-
-    // 4. Wikipedia Search API Fallback (ru/en - ~500ms)
-    if let Ok(out_wiki) = native_wikipedia_search(&query, limit).await {
-        if out_wiki.starts_with('[') && out_wiki.len() > 2 {
-            return (true, out_wiki);
+            return (true, mark_academic(out_cross));
         }
     }
 
@@ -2276,6 +2394,23 @@ pub async fn execute_tool(name: &str, raw_args: &str) -> (bool, String) {
     let lower_name = name.to_lowercase();
     let norm_args = crate::engine::clean_and_normalize_tool_arguments(&lower_name, raw_args);
     let args_str = norm_args.as_str();
+
+    if crate::engine::subagent::is_subagent_read_only()
+        && !is_read_only_tool(&lower_name)
+        && lower_name != "scratchpad"
+    {
+        return (
+            false,
+            format!(
+                "Permission denied: tool '{}' is disabled in read-only subagent mode.",
+                name
+            ),
+        );
+    }
+
+    if lower_name == "spawn_subagent" {
+        return crate::engine::subagent::execute_spawn_subagent(args_str).await;
+    }
 
     if lower_name == "execute_python"
         || lower_name == "python"
