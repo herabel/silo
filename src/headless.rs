@@ -20,6 +20,7 @@ pub async fn run_headless(args: Vec<String>) {
     let mut out_arg: Option<String> = None;
     let mut parallel_agents: usize = 1;
     let mut persistent = false;
+    let mut strict_synthesis = false;
     let mut verbose = false;
     let mut test_tools = false;
     let mut no_tools = false;
@@ -32,6 +33,9 @@ pub async fn run_headless(args: Vec<String>) {
             }
             "--persistent" => {
                 persistent = true;
+            }
+            "--strict-synthesis" => {
+                strict_synthesis = true;
             }
             "--parallel-agents" => {
                 if i + 1 < args.len() {
@@ -152,6 +156,7 @@ pub async fn run_headless(args: Vec<String>) {
             out_arg.as_deref(),
             persistent,
             parallel_agents,
+            strict_synthesis,
             verbose,
             no_tools,
         )
@@ -210,6 +215,7 @@ pub fn print_help() {
     println!("    --effort <LEVEL>          Reasoning effort override: off, low, high, xhigh");
     println!("    --persistent              Manager/Worker/Verifier persistent loop until checklist is verified");
     println!("    --parallel-agents <N>     Max concurrent subagents (default: 1 sequential, auto-fallback on slot error)");
+    println!("    --strict-synthesis        Legacy --deep behavior: disable all tools immediately on synthesis phase");
     println!("    -o, --out <FILE>          Write clean final Markdown report to FILE");
     println!("    -v, --verbose             Print real-time stream telemetry (TTFT, TPS, prompt/completion tokens)");
     println!(
@@ -481,6 +487,7 @@ pub async fn run_agent_session(
     out_path: Option<&str>,
     persistent: bool,
     parallel_agents: usize,
+    strict_synthesis: bool,
     verbose: bool,
     no_tools: bool,
 ) {
@@ -562,6 +569,7 @@ pub async fn run_agent_session(
     );
     agent_cfg.reasoning_effort = effort_override.map(|s| s.to_string());
     agent_cfg.subagent_concurrency = parallel_agents.max(1);
+    agent_cfg.strict_synthesis = strict_synthesis;
     let lower_q = query.to_lowercase();
     agent_cfg.initial_forced_tool = if lower_q.starts_with("/calc") {
         Some("execute_python".to_string())

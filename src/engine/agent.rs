@@ -73,6 +73,8 @@ pub struct AgentConfig {
     pub max_subagent_depth: usize,
     pub read_only_tools_only: bool,
     pub current_depth: usize,
+    pub strict_synthesis: bool,
+    pub build_phase_steps: usize,
 }
 
 impl AgentConfig {
@@ -107,6 +109,8 @@ impl AgentConfig {
             max_subagent_depth: 2,
             read_only_tools_only: false,
             current_depth: 0,
+            strict_synthesis: false,
+            build_phase_steps: if is_deep { 12 } else { 0 },
         }
     }
 }
@@ -299,6 +303,27 @@ pub async fn run_agent_loop(
     }
 }
 
+fn is_network_search_tool(name: &str) -> bool {
+    matches!(
+        name.to_lowercase().as_str(),
+        "web_search"
+            | "search"
+            | "duckduckgo_search"
+            | "google_search"
+            | "arxiv_search"
+            | "arxiv"
+            | "search_arxiv"
+            | "fetch_page"
+            | "fetch"
+            | "read_url"
+            | "web_fetch"
+            | "fetch_arxiv_paper"
+            | "fetch_arxiv"
+            | "arxiv_paper"
+            | "read_arxiv_paper"
+    )
+}
+
 async fn run_agent_loop_inner(
     mut messages: Vec<ChatMessage>,
     config: AgentConfig,
@@ -309,20 +334,64 @@ async fn run_agent_loop_inner(
     let mut call_counts: HashMap<(String, String), usize> = HashMap::new();
     let mut failed_counts: HashMap<(String, String), usize> = HashMap::new();
     let mut step = 0usize;
+    let mut build_steps_used = 0usize;
     let mut empty_recovery_count = 0usize;
+    let hard_step_limit = if config.is_deep && !config.strict_synthesis {
+        config.max_tool_steps + config.build_phase_steps
+    } else {
+        config.max_tool_steps
+    };
 
-    while step <= config.max_tool_steps {
+    while step <= hard_step_limit {
         if cancel_token.is_cancelled() {
             let _ = tx.send(AgentEvent::Cancelled);
             return;
         }
 
         step += 1;
-        let is_synthesis_phase =
+        let search_exhausted =
             config.is_deep && (step >= config.max_tool_steps || fetch_count >= config.max_fetches);
-        let enable_tools = config.enable_tools && !is_synthesis_phase;
+        let is_strict_synthesis =
+            search_exhausted && (config.strict_synthesis || build_steps_used >= config.build_phase_steps);
+        let is_build_phase = search_exhausted && !is_strict_synthesis;
+        let enable_tools = config.enable_tools && !is_strict_synthesis;
 
-        if is_synthesis_phase
+        if is_build_phase {
+            build_steps_used += 1;
+            if !messages
+                .iter()
+                .any(|m| m.content.contains("[BUILD & SYNTHESIS PHASE]"))
+            {
+                let evidence = crate::engine::get_global_evidence_dossier_for_ctx(
+                    config.context_config.context_window_tokens,
+                    config.context_config.max_output_tokens,
+                );
+                let remaining_build = config.build_phase_steps.saturating_sub(build_steps_used) + 1;
+                let phase_msg_text = if !evidence.is_empty() {
+                    format!(
+                        "[BUILD & SYNTHESIS PHASE]: Web/arXiv search tools are now CLOSED, but local tools (`write_file`, `edit_file`, `read_file`, `execute_python`, `query_research_board`) remain ENABLED for up to {} steps. Save any requested files/artifacts now, or reply directly without tool calls to deliver your final report:\n\n{}",
+                        remaining_build, evidence
+                    )
+                } else {
+                    format!(
+                        "[BUILD & SYNTHESIS PHASE]: Web/arXiv search tools are now CLOSED, while local tools (`write_file`, `edit_file`, `read_file`, `execute_python`, `query_research_board`) remain ENABLED for up to {} steps. Save any requested files/artifacts now, or reply directly without tool calls to finish.",
+                        remaining_build
+                    )
+                };
+                let phase_msg = ChatMessage::user(&phase_msg_text);
+                messages.push(phase_msg.clone());
+                let _ = tx.send(AgentEvent::Notice(format!(
+                    "[Build Phase]: Search closed; local write/edit/verify tools remain active for {} step(s).",
+                    remaining_build
+                )));
+                let _ = tx.send(AgentEvent::EvidenceBoardInjected {
+                    chars: phase_msg.content.len(),
+                    system_message: phase_msg,
+                });
+            }
+        }
+
+        if is_strict_synthesis
             && !messages
                 .iter()
                 .any(|m| m.content.contains("[SYNTHESIS MANDATE]"))
@@ -348,7 +417,7 @@ async fn run_agent_loop_inner(
 
         let _ = tx.send(AgentEvent::StepStarted {
             step,
-            max_steps: config.max_tool_steps,
+            max_steps: hard_step_limit,
             enable_tools,
         });
 
@@ -494,7 +563,7 @@ async fn run_agent_loop_inner(
                 continue;
             }
 
-            let is_synthesis_deferral = is_synthesis_phase
+            let is_synthesis_deferral = is_strict_synthesis
                 && content.len() < 600
                 && (content.contains("need more granular")
                     || content.contains("Executing targeted queries")
@@ -682,7 +751,17 @@ async fn run_agent_loop_inner(
                     let args = tc.arguments.clone();
                     let id = tc.id.clone();
                     async move {
-                        let (ok, out) = execute_tool(&name, &args).await;
+                        let (ok, out) = if is_build_phase && is_network_search_tool(&name) {
+                            (
+                                false,
+                                format!(
+                                    "Tool '{}' is closed in Build & Synthesis phase. Use write_file, edit_file, read_file, execute_python, or query_research_board.",
+                                    name
+                                ),
+                            )
+                        } else {
+                            execute_tool(&name, &args).await
+                        };
                         (id, name, args, ok, out)
                     }
                 });
@@ -736,7 +815,17 @@ async fn run_agent_loop_inner(
                 }
             } else {
                 let tc = batch[0];
-                let (ok, out) = execute_tool(&tc.name, &tc.arguments).await;
+                let (ok, out) = if is_build_phase && is_network_search_tool(&tc.name) {
+                    (
+                        false,
+                        format!(
+                            "Tool '{}' is closed in Build & Synthesis phase. Use write_file, edit_file, read_file, execute_python, or query_research_board.",
+                            tc.name
+                        ),
+                    )
+                } else {
+                    execute_tool(&tc.name, &tc.arguments).await
+                };
                 let key = (tc.name.clone(), tc.arguments.trim().to_string());
                 let total = call_counts.entry(key.clone()).or_insert(0);
                 *total += 1;
