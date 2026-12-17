@@ -1711,68 +1711,6 @@ pub async fn run_fetch_arxiv_paper(id_or_url: &str, query: Option<&str>) -> (boo
     (false, format!("Failed to retrieve arXiv paper: {}", clean_id))
 }
 
-async fn native_bing_rss_search(query: &str, limit: usize) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(6))
-        .build()
-        .map_err(|e| format!("Client error: {}", e))?;
-
-    let url = format!(
-        "https://www.bing.com/search?q={}&format=rss",
-        urlencoding_encode(query)
-    );
-    let body = client
-        .get(&url)
-        .header("Accept", "application/rss+xml, application/xml, text/xml")
-        .send()
-        .await
-        .map_err(|e| format!("Bing RSS error: {}", e))?
-        .text()
-        .await
-        .map_err(|e| format!("Bing RSS body error: {}", e))?;
-
-    let item_re = regex::Regex::new(r"(?s)<item>(.*?)</item>").map_err(|e| e.to_string())?;
-    let title_re = regex::Regex::new(r"(?s)<title>(.*?)</title>").map_err(|e| e.to_string())?;
-    let link_re = regex::Regex::new(r"(?s)<link>(.*?)</link>").map_err(|e| e.to_string())?;
-    let desc_re =
-        regex::Regex::new(r"(?s)<description>(.*?)</description>").map_err(|e| e.to_string())?;
-
-    let mut results = Vec::new();
-    for cap in item_re.captures_iter(&body) {
-        let block = cap.get(1).map(|m| m.as_str()).unwrap_or("");
-        let title = title_re
-            .captures(block)
-            .and_then(|c| c.get(1))
-            .map(|m| strip_html_tags(m.as_str()).replace("&amp;", "&").trim().to_string())
-            .unwrap_or_default();
-        let link = link_re
-            .captures(block)
-            .and_then(|c| c.get(1))
-            .map(|m| m.as_str().replace("&amp;", "&").trim().to_string())
-            .unwrap_or_default();
-        let snippet = desc_re
-            .captures(block)
-            .and_then(|c| c.get(1))
-            .map(|m| strip_html_tags(m.as_str()).replace("&amp;", "&").trim().to_string())
-            .unwrap_or_default();
-        if !title.is_empty() && !link.is_empty() {
-            results.push(serde_json::json!({
-                "title": title,
-                "url": link,
-                "snippet": snippet,
-                "source": "bing"
-            }));
-            if results.len() >= limit {
-                break;
-            }
-        }
-    }
-
-    serde_json::to_string_pretty(&results).map_err(|e| e.to_string())
-}
-
 pub async fn run_web_search(raw_query: &str, limit: usize) -> (bool, String) {
     let query = clean_search_query(raw_query);
     if query.is_empty() {
@@ -1804,51 +1742,46 @@ pub async fn run_web_search(raw_query: &str, limit: usize) -> (bool, String) {
         }
     }
 
-    // 1.5. Optional local/self-hosted SearXNG instance (if SILO_SEARXNG_URL is configured)
-    if let Ok(searx_base) = std::env::var("SILO_SEARXNG_URL") {
-        let searx_base = searx_base.trim().trim_end_matches('/');
-        if !searx_base.is_empty() {
-            if let Ok(client) = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(6))
-                .build()
-            {
-                let url = format!("{}/search", searx_base);
-                if let Ok(resp) = client
-                    .get(&url)
-                    .query(&[("q", query.as_str()), ("format", "json")])
-                    .send()
-                    .await
-                {
-                    if let Ok(json) = resp.json::<serde_json::Value>().await {
-                        if let Some(arr) = json.get("results").and_then(|v| v.as_array()) {
-                            let items: Vec<serde_json::Value> = arr
-                                .iter()
-                                .take(limit)
-                                .map(|r| {
-                                    serde_json::json!({
-                                        "title": r.get("title").and_then(|v| v.as_str()).unwrap_or(""),
-                                        "url": r.get("url").and_then(|v| v.as_str()).unwrap_or(""),
-                                        "snippet": r.get("content").and_then(|v| v.as_str()).unwrap_or(""),
-                                        "source": "searxng"
-                                    })
-                                })
-                                .collect();
-                            if !items.is_empty() {
-                                if let Ok(out) = serde_json::to_string_pretty(&items) {
-                                    return (true, out);
-                                }
-                            }
+    // 1.5. Local/self-hosted SearXNG instance (SILO_SEARXNG_URL or default http://127.0.0.1:8888)
+    let searx_env = std::env::var("SILO_SEARXNG_URL").unwrap_or_default();
+    let searx_candidate = if searx_env.trim().is_empty() {
+        "http://127.0.0.1:8888"
+    } else {
+        searx_env.trim().trim_end_matches('/')
+    };
+    if let Ok(client) = reqwest::Client::builder()
+        .connect_timeout(Duration::from_millis(350))
+        .timeout(Duration::from_secs(6))
+        .build()
+    {
+        let url = format!("{}/search", searx_candidate);
+        if let Ok(resp) = client
+            .get(&url)
+            .query(&[("q", query.as_str()), ("format", "json")])
+            .send()
+            .await
+        {
+            if let Ok(json) = resp.json::<serde_json::Value>().await {
+                if let Some(arr) = json.get("results").and_then(|v| v.as_array()) {
+                    let items: Vec<serde_json::Value> = arr
+                        .iter()
+                        .take(limit)
+                        .map(|r| {
+                            serde_json::json!({
+                                "title": r.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                                "url": r.get("url").and_then(|v| v.as_str()).unwrap_or(""),
+                                "snippet": r.get("content").and_then(|v| v.as_str()).unwrap_or(""),
+                                "source": "searxng"
+                            })
+                        })
+                        .collect();
+                    if !items.is_empty() {
+                        if let Ok(out) = serde_json::to_string_pretty(&items) {
+                            return (true, out);
                         }
                     }
                 }
             }
-        }
-    }
-
-    // 1.7. Bing RSS general web search fallback (fast XML, works when DDG is blocked/throttled)
-    if let Ok(out_bing) = native_bing_rss_search(&query, limit).await {
-        if out_bing.starts_with('[') && out_bing.len() > 2 {
-            return (true, out_bing);
         }
     }
 
