@@ -175,7 +175,7 @@ pub fn print_help() {
         .and_then(|n| n.to_str())
         .unwrap_or("silo");
 
-    println!("⚡ Silo v0.2.1 — Privacy-First Local AI Workbench & Autonomous Research Agent");
+    println!("⚡ Silo v0.2.2 — Privacy-First Local AI Workbench & Autonomous Research Agent");
     println!();
     println!("USAGE:");
     println!("    {bin_basename} [OPTIONS]");
