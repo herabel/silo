@@ -227,8 +227,8 @@ pub fn print_help() {
     println!(
         "    • scratchpad              Compaction-immune working memory & hypothesis checklist"
     );
-    println!("    • web_search              High-speed DuckDuckGo web search");
-    println!("    • fetch_page              HTML-to-Markdown distillation engine (web_scout)");
+    println!("    • web_search              Web search (DuckDuckGo, local SearXNG :8888 / SILO_SEARXNG_URL, Wikipedia)");
+    println!("    • fetch_page              HTML-to-Markdown & BM25 RAG distillation (with curl fallback)");
     println!("    • arxiv_search            Academic paper discovery on arXiv");
     println!(
         "    • fetch_arxiv_paper       Full-text arXiv paper retrieval into local BM25 RAG index"
@@ -251,20 +251,26 @@ pub fn print_help() {
     println!("    # 1. Launch privacy-first desktop UI (default):");
     println!("    {bin_basename}");
     println!();
-    println!("    # 2. Run 30-step deep research with local Inkling/llama-server:");
-    println!("    {bin_basename} --deep \"Stateful DPI evasion mechanisms\" --url http://127.0.0.1:8085 --model \"Inkling-2-Mini\" --steps 30 -v");
+    println!("    # 2. Run deep research with SearXNG/web + Markdown export:");
+    println!("    {bin_basename} --deep \"Stateful DPI evasion mechanisms\" --url http://127.0.0.1:8086 --ctx 32768 --effort high -o report.md -v");
     println!();
-    println!("    # 3. Code review / audit turn with tools:");
+    println!("    # 3. Persistent Manager + Coder/Verifier subagents:");
+    println!("    {bin_basename} --persistent -p \"Build and test an INI parser crate in /tmp/ini\" --url http://127.0.0.1:8086 --ctx 32768 -v");
+    println!();
+    println!("    # 4. Code review / audit turn with tools:");
     println!("    {bin_basename} --prompt \"Audit src/engine/mod.rs for memory safety and lock contention\" -v");
     println!();
-    println!("    # 4. Immediate Python numerical verification:");
+    println!("    # 5. Immediate Python numerical verification:");
     println!("    {bin_basename} --eval \"import math; print('BDP:', 1e9 * 0.05 / 8 / 1024 / 1024, 'MB')\"");
     println!();
-    println!("    # 5. Run tool diagnostics smoke test:");
-    println!("    {bin_basename} --test-tools --url http://127.0.0.1:8085");
+    println!("    # 6. Run tool diagnostics smoke test:");
+    println!("    {bin_basename} --test-tools --url http://127.0.0.1:8086");
     println!();
-    println!("    # 6. Start MCP stdio server for Claude / external agents:");
+    println!("    # 7. Start MCP stdio server for Claude / external agents:");
     println!("    {bin_basename} --mcp");
+    println!();
+    println!("ENVIRONMENT VARIABLES:");
+    println!("    SILO_SEARXNG_URL          Optional SearXNG endpoint (defaults to probing http://127.0.0.1:8888)");
     println!();
     println!("CONFIGURATION & VAULT PATHS:");
     println!("    Config:  ~/.silo/config.json");

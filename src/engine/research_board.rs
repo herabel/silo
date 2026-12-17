@@ -267,6 +267,7 @@ pub fn format_bounded_dossier_with_limit(full: String, max_bytes: usize) -> Stri
     full
 }
 
+#[allow(dead_code)]
 pub fn format_bounded_dossier(full: String) -> String {
     format_bounded_dossier_with_limit(full, 16_000)
 }
@@ -341,6 +342,7 @@ pub fn get_global_evidence_dossier_for_ctx(
     .unwrap_or_default()
 }
 
+#[allow(dead_code)]
 pub fn get_global_evidence_dossier() -> String {
     get_global_evidence_dossier_for_ctx(32_768, 8_192)
 }
