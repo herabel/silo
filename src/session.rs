@@ -250,6 +250,33 @@ pub enum CustomPromptMode {
 }
 
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SecurityLevel {
+    #[default]
+    Unrestricted,
+    Workspace,
+    ReadOnly,
+}
+
+impl SecurityLevel {
+    pub fn label(&self) -> &'static str {
+        match self {
+            SecurityLevel::Unrestricted => "Unrestricted",
+            SecurityLevel::Workspace => "Workspace",
+            SecurityLevel::ReadOnly => "Read-Only",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Option<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "unrestricted" | "off" | "full" | "none" => Some(SecurityLevel::Unrestricted),
+            "workspace" | "standard" | "sandbox" | "safe" => Some(SecurityLevel::Workspace),
+            "readonly" | "read-only" | "read_only" | "strict" => Some(SecurityLevel::ReadOnly),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ContextConfig {
     #[serde(default = "default_true")]
@@ -276,6 +303,12 @@ pub struct ContextConfig {
 
     #[serde(default = "default_true")]
     pub mask_tool_outputs: bool,
+
+    #[serde(default)]
+    pub security_level: SecurityLevel,
+
+    #[serde(default)]
+    pub workspace_dir: String,
 
     #[serde(default)]
     pub custom_system_prompt: String,
@@ -314,6 +347,8 @@ impl Default for ContextConfig {
             spoof_user_home: String::new(),
             enable_tools: true,
             mask_tool_outputs: true,
+            security_level: SecurityLevel::Unrestricted,
+            workspace_dir: String::new(),
             custom_system_prompt: String::new(),
             custom_prompt_mode: CustomPromptMode::Append,
             context_window_tokens: 32768,
@@ -444,6 +479,8 @@ impl From<ContextConfigV1> for ContextConfig {
             spoof_user_home: c.spoof_user_home,
             enable_tools: c.enable_tools,
             mask_tool_outputs: c.mask_tool_outputs,
+            security_level: SecurityLevel::Unrestricted,
+            workspace_dir: String::new(),
             custom_system_prompt: c.custom_system_prompt,
             custom_prompt_mode: c.custom_prompt_mode,
             context_window_tokens: 32768,

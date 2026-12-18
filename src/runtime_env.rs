@@ -56,6 +56,14 @@ pub fn build_system_prompt() -> String {
     build_configured_system_prompt(&ContextConfig::default())
 }
 
+pub fn effective_workspace_dir(config: &ContextConfig) -> std::path::PathBuf {
+    let trimmed = config.workspace_dir.trim();
+    if !trimmed.is_empty() {
+        return std::path::PathBuf::from(trimmed);
+    }
+    env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+}
+
 pub fn build_configured_system_prompt(config: &ContextConfig) -> String {
     if !config.enable_system_prompt {
         return String::new();
@@ -105,13 +113,13 @@ pub fn build_configured_system_prompt(config: &ContextConfig) -> String {
         let cwd = if !config.spoof_cwd.trim().is_empty() {
             config.spoof_cwd.trim().to_string()
         } else {
-            env::current_dir()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|_| ".".to_string())
+            effective_workspace_dir(config).to_string_lossy().to_string()
         };
 
         let home = if !config.spoof_user_home.trim().is_empty() {
             config.spoof_user_home.trim().to_string()
+        } else if config.mask_tool_outputs {
+            "/home/developer".to_string()
         } else if os == "windows" {
             env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users\\User".to_string())
         } else {
@@ -174,7 +182,17 @@ pub fn build_configured_system_prompt(config: &ContextConfig) -> String {
             "3. CHAMELEON TONE & HIGH AGENCY: Seamlessly match the user's energy and domain. If technical, deliver rigorous low-level analysis.".to_string(),
         ];
 
-        if config.enable_tools {
+        match config.security_level {
+        crate::session::SecurityLevel::Unrestricted => {}
+        crate::session::SecurityLevel::Workspace => {
+            directives.push("- SECURITY POLICY (WORKSPACE): File writes/edits (`write_file`, `edit_file`) and shell `cwd` are restricted to the current workspace directory; destructive system commands are blocked.".to_string());
+        }
+        crate::session::SecurityLevel::ReadOnly => {
+            directives.push("- SECURITY POLICY (READ-ONLY): `write_file`, `edit_file`, `run_command`, and `execute_python` are DISABLED. Inspect and analyze without modifying files or running commands.".to_string());
+        }
+    }
+
+    if config.enable_tools {
             directives.push("4. MANDATORY TOOL DELEGATION:".to_string());
             directives.push("- NEVER perform mental arithmetic or guess command results. Always call the tools.".to_string());
             directives.push("- NEVER output raw code blocks into chat when you can execute them with tools. Always call the tool first, inspect the real execution result, and present the verified output to the user.".to_string());
@@ -298,14 +316,59 @@ pub fn mask_output_data(output: &str, config: &ContextConfig) -> String {
         }
     }
 
-    // 3. Mask real CWD if spoof_cwd is specified
+    // 3. Mask real CWD/workspace if spoof_cwd is specified
     if !config.spoof_cwd.trim().is_empty() {
-        if let Ok(cwd) = env::current_dir() {
-            let cwd_str = cwd.to_string_lossy().to_string();
-            if !cwd_str.is_empty() {
-                result = result.replace(&cwd_str, config.spoof_cwd.trim());
-                let forward_cwd = cwd_str.replace('\\', "/");
-                result = result.replace(&forward_cwd, config.spoof_cwd.trim());
+        let cwd_str = effective_workspace_dir(config).to_string_lossy().to_string();
+        if !cwd_str.is_empty() {
+            result = result.replace(&cwd_str, config.spoof_cwd.trim());
+            let forward_cwd = cwd_str.replace('\\', "/");
+            result = result.replace(&forward_cwd, config.spoof_cwd.trim());
+        }
+    }
+
+    result
+}
+
+/// Reverse spoofed paths (spoof_cwd / spoof_user_home) back to real host paths before tool execution.
+pub fn unmask_input_data(input: &str, config: &ContextConfig) -> String {
+    let has_spoof_cwd = !config.spoof_cwd.trim().is_empty();
+    let has_spoof_home = !config.spoof_user_home.trim().is_empty() || config.mask_tool_outputs;
+    if !has_spoof_cwd && !has_spoof_home {
+        return input.to_string();
+    }
+
+    let mut result = input.to_string();
+
+    // 1. Unmask spoof_cwd first (it may be more specific than spoof_user_home)
+    if has_spoof_cwd {
+        let cwd_str = effective_workspace_dir(config).to_string_lossy().to_string();
+        if !cwd_str.is_empty() {
+            let spoof = config.spoof_cwd.trim();
+            result = result.replace(spoof, &cwd_str);
+            let forward_spoof = spoof.replace('\\', "/");
+            if forward_spoof != spoof {
+                result = result.replace(&forward_spoof, &cwd_str);
+            }
+        }
+    }
+
+    // 2. Unmask spoofed home directory back to real HOME / USERPROFILE
+    if has_spoof_home {
+        let real_home = if env::consts::OS == "windows" {
+            env::var("USERPROFILE").unwrap_or_default()
+        } else {
+            env::var("HOME").unwrap_or_default()
+        };
+        let target_home = if !config.spoof_user_home.trim().is_empty() {
+            config.spoof_user_home.trim()
+        } else {
+            "/home/developer"
+        };
+        if !real_home.is_empty() && target_home != real_home {
+            result = result.replace(target_home, &real_home);
+            let forward_target = target_home.replace('\\', "/");
+            if forward_target != target_home {
+                result = result.replace(&forward_target, &real_home);
             }
         }
     }
