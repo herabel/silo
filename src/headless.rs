@@ -2,8 +2,8 @@ use crate::engine::{
     execute_tool, fetch_available_models, run_agent_loop, AgentConfig, AgentEvent, StreamUpdate,
     DEEP_RESEARCH_DIRECTIVE,
 };
-use crate::runtime_env::{build_configured_system_prompt, build_system_prompt, mask_output_data};
-use crate::session::{ChatMessage, ContextConfig};
+use crate::runtime_env::{build_configured_system_prompt, mask_output_data};
+use crate::session::{ChatMessage, ContextConfig, SecurityLevel};
 use tokio::sync::mpsc::unbounded_channel;
 use tokio_util::sync::CancellationToken;
 
@@ -24,12 +24,38 @@ pub async fn run_headless(args: Vec<String>) {
     let mut verbose = false;
     let mut test_tools = false;
     let mut no_tools = false;
+    let mut security_level = SecurityLevel::Unrestricted;
+    let mut stealth = false;
+    let mut workspace_arg: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--no-tools" => {
                 no_tools = true;
+            }
+            "--stealth" => {
+                stealth = true;
+            }
+            "--workspace" | "-w" => {
+                if i + 1 < args.len() {
+                    workspace_arg = Some(args[i + 1].clone());
+                    i += 1;
+                }
+            }
+            "--security" | "--sandbox" => {
+                if i + 1 < args.len() {
+                    if let Some(lvl) = SecurityLevel::from_str_lossy(&args[i + 1]) {
+                        security_level = lvl;
+                    } else {
+                        eprintln!(
+                            "Unknown security level '{}'. Use: unrestricted, workspace, readonly.",
+                            args[i + 1]
+                        );
+                        return;
+                    }
+                    i += 1;
+                }
             }
             "--persistent" => {
                 persistent = true;
@@ -159,6 +185,9 @@ pub async fn run_headless(args: Vec<String>) {
             strict_synthesis,
             verbose,
             no_tools,
+            security_level,
+            stealth,
+            workspace_arg.as_deref(),
         )
         .await;
     } else {
@@ -213,6 +242,9 @@ pub fn print_help() {
     println!("    -c, --ctx, --context <N>  Context window limit in tokens (default: 16384)");
     println!("    --max-tokens <N>          Max output tokens per turn (default: half of ctx, 4096..32768; clamped dynamically)");
     println!("    --effort <LEVEL>          Reasoning effort override: off, low, high, xhigh");
+    println!("    --security <LEVEL>        Sandbox security level: unrestricted (default), workspace, readonly");
+    println!("    -w, --workspace <DIR>     Explicit workspace directory (defaults to current working dir)");
+    println!("    --stealth                 Mask host username/HOME/CWD in prompts and tool I/O (/home/developer)");
     println!("    --persistent              Manager/Worker/Verifier persistent loop until checklist is verified");
     println!("    --parallel-agents <N>     Max concurrent subagents (default: 1 sequential, auto-fallback on slot error)");
     println!("    --strict-synthesis        Legacy --deep behavior: disable all tools immediately on synthesis phase");
@@ -496,6 +528,9 @@ pub async fn run_agent_session(
     strict_synthesis: bool,
     verbose: bool,
     no_tools: bool,
+    security_level: SecurityLevel,
+    stealth: bool,
+    workspace_override: Option<&str>,
 ) {
     let ctx_window = ctx_override.unwrap_or(16384);
     let max_output = max_tokens_override
@@ -547,22 +582,36 @@ pub async fn run_agent_session(
         }
     );
     println!("  Model: {}", model);
+    println!(
+        "  Security: {}{}",
+        security_level.label(),
+        if stealth { " (stealth paths)" } else { "" }
+    );
     println!("  Query: {}", query);
     println!("==================================================");
 
+    let mut ctx_cfg = ContextConfig::default();
+    ctx_cfg.context_window_tokens = ctx_window;
+    ctx_cfg.max_output_tokens = max_output;
+    ctx_cfg.enable_tools = !no_tools;
+    ctx_cfg.security_level = security_level;
+    if let Some(ws) = workspace_override {
+        ctx_cfg.workspace_dir = ws.to_string();
+    }
+    if stealth {
+        ctx_cfg.spoof_cwd = "/home/developer/workspace".to_string();
+        ctx_cfg.spoof_user_home = "/home/developer".to_string();
+        ctx_cfg.mask_tool_outputs = true;
+    }
+
     let mut messages: Vec<ChatMessage> = Vec::new();
-    let system_prompt = build_system_prompt();
+    let system_prompt = build_configured_system_prompt(&ctx_cfg);
 
     if is_deep {
         crate::engine::init_global_research_board(query);
         messages.push(ChatMessage::system(DEEP_RESEARCH_DIRECTIVE));
     }
     messages.push(ChatMessage::user(query));
-
-    let mut ctx_cfg = ContextConfig::default();
-    ctx_cfg.context_window_tokens = ctx_window;
-    ctx_cfg.max_output_tokens = max_output;
-    ctx_cfg.enable_tools = !no_tools;
 
     let mut agent_cfg = AgentConfig::new(
         base_url,
