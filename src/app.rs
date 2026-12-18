@@ -1,5 +1,5 @@
 use crate::engine::{
-    execute_tool, fetch_available_models, run_agent_loop, strip_tool_tags, AgentConfig,
+    execute_tool_with_context, fetch_available_models, run_agent_loop, strip_tool_tags, AgentConfig,
     AgentEvent, ModelInfo, StreamUpdate, DEEP_RESEARCH_DIRECTIVE,
 };
 use crate::runtime_env::build_configured_system_prompt;
@@ -1112,8 +1112,13 @@ impl SiloApp {
         self.show_process_panel = true;
         self.status_message = format!("Running tool: {}...", tool_name);
 
+        let ctx_cfg = self
+            .active_session()
+            .map(|s| s.context_config.clone())
+            .unwrap_or_default();
+
         self.tokio_handle.spawn(async move {
-            let (ok, output) = execute_tool(&tool_name, &args_json).await;
+            let (ok, output) = execute_tool_with_context(&tool_name, &args_json, &ctx_cfg).await;
             let _ = tx.send((id, tool_name, ok, output));
         });
     }
@@ -3750,7 +3755,7 @@ impl eframe::App for SiloApp {
                                                     }
 
                                                     ui.add_space(4.0);
-                                                    if ui.checkbox(&mut sess.context_config.mask_tool_outputs, "Sanitize real user paths & username in tool outputs").changed() {
+                                                    if ui.checkbox(&mut sess.context_config.mask_tool_outputs, "Sanitize & remap user paths/username in tool I/O").changed() {
                                                         save_needed = true;
                                                     }
                                                 });
@@ -3768,6 +3773,36 @@ impl eframe::App for SiloApp {
                                                     if ui.checkbox(&mut sess.context_config.enable_tools, "Enable Tool Calling (Python, Shell, Web Search, Web Scout)").changed() {
                                                         save_needed = true;
                                                     }
+                                                    ui.add_space(6.0);
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(RichText::new("Security Level:").size(12.0));
+                                                        for (lvl, label) in [
+                                                            (crate::session::SecurityLevel::Unrestricted, "Unrestricted"),
+                                                            (crate::session::SecurityLevel::Workspace, "Workspace"),
+                                                            (crate::session::SecurityLevel::ReadOnly, "Read-Only"),
+                                                        ] {
+                                                            if ui.selectable_value(&mut sess.context_config.security_level, lvl, label).changed() {
+                                                                save_needed = true;
+                                                            }
+                                                        }
+                                                    });
+                                                    let sec_hint = match sess.context_config.security_level {
+                                                        crate::session::SecurityLevel::Unrestricted => "Full host access (all tools & paths).",
+                                                        crate::session::SecurityLevel::Workspace => "File writes/edits & shell cwd locked to workspace; destructive commands blocked.",
+                                                        crate::session::SecurityLevel::ReadOnly => "Read-only inspection: write_file, edit_file, run_command, and execute_python disabled.",
+                                                    };
+                                                    ui.label(RichText::new(sec_hint).size(11.0).color(Color32::from_rgb(148, 163, 184)));
+                                                    ui.add_space(4.0);
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(RichText::new("Workspace Dir:").size(12.0));
+                                                        if ui.add(
+                                                            egui::TextEdit::singleline(&mut sess.context_config.workspace_dir)
+                                                                .hint_text("empty = current dir")
+                                                                .desired_width(ui.available_width()),
+                                                        ).changed() {
+                                                            save_needed = true;
+                                                        }
+                                                    });
                                                 });
 
                                             ui.add_space(8.0);
