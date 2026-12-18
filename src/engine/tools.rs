@@ -2391,10 +2391,172 @@ pub fn is_read_only_tool(name: &str) -> bool {
     )
 }
 
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(c) => out.push(c),
+        }
+    }
+    out
+}
+
+fn resolve_tool_path(raw_path: &str, ctx: &crate::session::ContextConfig) -> String {
+    let ws_trimmed = ctx.workspace_dir.trim();
+    if ws_trimmed.is_empty() {
+        return raw_path.to_string();
+    }
+    let trimmed = raw_path.trim();
+    let ws = std::path::PathBuf::from(ws_trimmed);
+    if trimmed.is_empty() || trimmed == "." {
+        return ws.to_string_lossy().to_string();
+    }
+    if Path::new(trimmed).is_relative() {
+        return ws.join(trimmed).to_string_lossy().to_string();
+    }
+    raw_path.to_string()
+}
+
+fn is_path_within_workspace(raw_path: &str, ctx: &crate::session::ContextConfig) -> bool {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let cwd = crate::runtime_env::effective_workspace_dir(ctx);
+    let workspace = std::fs::canonicalize(&cwd).unwrap_or_else(|_| normalize_lexical_path(&cwd));
+    let candidate = if Path::new(trimmed).is_absolute() {
+        PathBuf::from(trimmed)
+    } else {
+        workspace.join(trimmed)
+    };
+    let normalized = normalize_lexical_path(&candidate);
+    if !normalized.starts_with(&workspace) {
+        return false;
+    }
+    // Also verify nearest existing ancestor against symlink escapes
+    let mut ancestor = normalized.as_path();
+    while !ancestor.exists() {
+        match ancestor.parent() {
+            Some(p) => ancestor = p,
+            None => break,
+        }
+    }
+    if ancestor.exists() {
+        if let Ok(canon) = std::fs::canonicalize(ancestor) {
+            return canon.starts_with(&workspace);
+        }
+    }
+    true
+}
+
+fn check_destructive_shell_command(cmd: &str) -> Option<&'static str> {
+    let collapsed = cmd
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let blocked = [
+        ("rm -rf /", "recursive root deletion"),
+        ("rm -fr /", "recursive root deletion"),
+        ("rm -rf ~", "recursive home deletion"),
+        ("rm -fr ~", "recursive home deletion"),
+        ("mkfs.", "filesystem format"),
+        ("dd if=", "raw disk write"),
+        (":(){:|:&};:", "fork bomb"),
+        ("chmod -r 777 /", "recursive root chmod"),
+        ("> /dev/sd", "raw block device write"),
+        ("> /dev/nvme", "raw block device write"),
+    ];
+    for (pat, reason) in blocked {
+        if collapsed.contains(pat) {
+            return Some(reason);
+        }
+    }
+    if collapsed.starts_with("shutdown")
+        || collapsed.starts_with("reboot")
+        || collapsed.starts_with("poweroff")
+    {
+        return Some("system power state change");
+    }
+    None
+}
+
+fn unmask_json_strings(val: &mut serde_json::Value, ctx: &crate::session::ContextConfig) {
+    match val {
+        serde_json::Value::String(s) => {
+            *s = crate::runtime_env::unmask_input_data(s, ctx);
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                unmask_json_strings(item, ctx);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                unmask_json_strings(v, ctx);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn unmask_tool_args(raw_args: &str, ctx: &crate::session::ContextConfig) -> String {
+    if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(raw_args) {
+        unmask_json_strings(&mut val, ctx);
+        return serde_json::to_string(&val).unwrap_or_else(|_| raw_args.to_string());
+    }
+    crate::runtime_env::unmask_input_data(raw_args, ctx)
+}
+
 pub async fn execute_tool(name: &str, raw_args: &str) -> (bool, String) {
+    execute_tool_with_context(name, raw_args, &crate::session::ContextConfig::default()).await
+}
+
+pub async fn execute_tool_with_context(
+    name: &str,
+    raw_args: &str,
+    ctx: &crate::session::ContextConfig,
+) -> (bool, String) {
     let lower_name = name.to_lowercase();
     let norm_args = crate::engine::clean_and_normalize_tool_arguments(&lower_name, raw_args);
-    let args_str = norm_args.as_str();
+    let unmasked_args = unmask_tool_args(&norm_args, ctx);
+    let args_str = unmasked_args.as_str();
+
+    if ctx.security_level == crate::session::SecurityLevel::ReadOnly
+        && matches!(
+            lower_name.as_str(),
+            "write_file"
+                | "write"
+                | "edit_file"
+                | "edit"
+                | "patch"
+                | "run_command"
+                | "bash"
+                | "shell"
+                | "cmd"
+                | "execute_python"
+                | "python"
+                | "calc"
+                | "eval"
+        )
+    {
+        return (
+            false,
+            format!(
+                "Security policy (Read-Only): tool '{}' is disabled.",
+                name
+            ),
+        );
+    }
 
     if crate::engine::subagent::is_subagent_read_only()
         && !is_read_only_tool(&lower_name)
@@ -2498,7 +2660,33 @@ pub async fn execute_tool(name: &str, raw_args: &str) -> (bool, String) {
         } else {
             (args_str.to_string(), None)
         };
-        run_shell_command(&cmd, cwd.as_deref()).await
+        let effective_cwd = match cwd {
+            Some(d) => Some(resolve_tool_path(&d, ctx)),
+            None if !ctx.workspace_dir.trim().is_empty() => {
+                Some(ctx.workspace_dir.trim().to_string())
+            }
+            None => None,
+        };
+        if ctx.security_level == crate::session::SecurityLevel::Workspace {
+            if let Some(reason) = check_destructive_shell_command(&cmd) {
+                return (
+                    false,
+                    format!("Security policy (Workspace): blocked destructive command ({}).", reason),
+                );
+            }
+            if let Some(ref d) = effective_cwd {
+                if !is_path_within_workspace(d, ctx) {
+                    return (
+                        false,
+                        format!(
+                            "Security policy (Workspace): command cwd '{}' is outside the workspace.",
+                            d
+                        ),
+                    );
+                }
+            }
+        }
+        run_shell_command(&cmd, effective_cwd.as_deref()).await
     } else if lower_name == "read_file" || lower_name == "read" {
         let (path, start, end) =
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(args_str) {
@@ -2537,7 +2725,8 @@ pub async fn execute_tool(name: &str, raw_args: &str) -> (bool, String) {
             } else {
                 (args_str.to_string(), None, None)
             };
-        run_read_file(&path, start, end).await
+        let resolved = resolve_tool_path(&path, ctx);
+        run_read_file(&resolved, start, end).await
     } else if lower_name == "write_file" || lower_name == "write" {
         let (path, content) = if let Ok(val) = serde_json::from_str::<serde_json::Value>(args_str) {
             let p = val
@@ -2571,7 +2760,19 @@ pub async fn execute_tool(name: &str, raw_args: &str) -> (bool, String) {
         } else {
             (args_str.to_string(), String::new())
         };
-        run_write_file(&path, &content).await
+        let resolved = resolve_tool_path(&path, ctx);
+        if ctx.security_level == crate::session::SecurityLevel::Workspace
+            && !is_path_within_workspace(&resolved, ctx)
+        {
+            return (
+                false,
+                format!(
+                    "Security policy (Workspace): write_file path '{}' is outside the workspace.",
+                    path
+                ),
+            );
+        }
+        run_write_file(&resolved, &content).await
     } else if lower_name == "edit_file" || lower_name == "edit" || lower_name == "patch" {
         let (path, target, replacement) = if let Ok(val) = serde_json::from_str::<serde_json::Value>(args_str) {
             let p = val
@@ -2599,7 +2800,19 @@ pub async fn execute_tool(name: &str, raw_args: &str) -> (bool, String) {
         } else {
             (String::new(), String::new(), String::new())
         };
-        run_edit_file(&path, &target, &replacement).await
+        let resolved = resolve_tool_path(&path, ctx);
+        if ctx.security_level == crate::session::SecurityLevel::Workspace
+            && !is_path_within_workspace(&resolved, ctx)
+        {
+            return (
+                false,
+                format!(
+                    "Security policy (Workspace): edit_file path '{}' is outside the workspace.",
+                    path
+                ),
+            );
+        }
+        run_edit_file(&resolved, &target, &replacement).await
     } else if lower_name == "list_dir" || lower_name == "ls" || lower_name == "dir" {
         let (path, depth) = if let Ok(val) = serde_json::from_str::<serde_json::Value>(args_str) {
             let p = val
@@ -2634,7 +2847,8 @@ pub async fn execute_tool(name: &str, raw_args: &str) -> (bool, String) {
                 None,
             )
         };
-        run_list_dir(&path, depth).await
+        let resolved = resolve_tool_path(&path, ctx);
+        run_list_dir(&resolved, depth).await
     } else if lower_name == "search_files" || lower_name == "grep" || lower_name == "search_code" {
         let (pattern, path) = if let Ok(val) = serde_json::from_str::<serde_json::Value>(args_str) {
             let pat = val
@@ -2667,7 +2881,8 @@ pub async fn execute_tool(name: &str, raw_args: &str) -> (bool, String) {
         } else {
             (args_str.to_string(), ".".to_string())
         };
-        run_search_files(&pattern, &path).await
+        let resolved = resolve_tool_path(&path, ctx);
+        run_search_files(&pattern, &resolved).await
     } else if lower_name == "web_search"
         || lower_name == "search"
         || lower_name == "duckduckgo_search"
@@ -3110,5 +3325,71 @@ fn calculate_hash(data: &[u8]) -> u64 {
         }).to_string();
         let (ok, out) = execute_tool("fetch_arxiv_paper", &args).await;
         assert!(!ok || out.contains("9999.99999"));
+    }
+
+    #[tokio::test]
+    async fn test_security_levels_and_path_unmasking() {
+        let mut ro_ctx = crate::session::ContextConfig::default();
+        ro_ctx.security_level = crate::session::SecurityLevel::ReadOnly;
+
+        let (ok, msg) = execute_tool_with_context(
+            "write_file",
+            r#"{"path":"tmp_ro.txt","content":"x"}"#,
+            &ro_ctx,
+        )
+        .await;
+        assert!(!ok && msg.contains("Read-Only"));
+
+        let (ok, msg) = execute_tool_with_context(
+            "run_command",
+            r#"{"cmd":"echo hi"}"#,
+            &ro_ctx,
+        )
+        .await;
+        assert!(!ok && msg.contains("Read-Only"));
+
+        let (ok, _) = execute_tool_with_context("list_dir", r#"{"path":"."}"#, &ro_ctx).await;
+        assert!(ok);
+
+        let mut ws_ctx = crate::session::ContextConfig::default();
+        ws_ctx.security_level = crate::session::SecurityLevel::Workspace;
+
+        let (ok, msg) = execute_tool_with_context(
+            "write_file",
+            r#"{"path":"/tmp/silo_escape_test.txt","content":"x"}"#,
+            &ws_ctx,
+        )
+        .await;
+        assert!(!ok && msg.contains("outside the workspace"));
+
+        let (ok, msg) = execute_tool_with_context(
+            "write_file",
+            r#"{"path":"../silo_escape_test.txt","content":"x"}"#,
+            &ws_ctx,
+        )
+        .await;
+        assert!(!ok && msg.contains("outside the workspace"));
+
+        let (ok, msg) = execute_tool_with_context(
+            "run_command",
+            r#"{"cmd":"rm -rf /"}"#,
+            &ws_ctx,
+        )
+        .await;
+        assert!(!ok && msg.contains("destructive command"));
+
+        // Bidirectional path masking roundtrip
+        let mut stealth_ctx = crate::session::ContextConfig::default();
+        stealth_ctx.spoof_cwd = "/home/developer/workspace".to_string();
+        stealth_ctx.spoof_user_home = "/home/developer".to_string();
+        stealth_ctx.mask_tool_outputs = true;
+
+        let unmasked = unmask_tool_args(
+            r#"{"path":"/home/developer/workspace/Cargo.toml"}"#,
+            &stealth_ctx,
+        );
+        let cwd_str = std::env::current_dir().unwrap().to_string_lossy().to_string();
+        assert!(unmasked.contains(&cwd_str), "unmasked={}", unmasked);
+        assert!(!unmasked.contains("/home/developer/workspace"));
     }
 }

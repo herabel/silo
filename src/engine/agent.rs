@@ -1,5 +1,6 @@
 use crate::engine::{
-    execute_tool, extract_text_tool_calls, is_read_only_tool, stream_completion, StreamUpdate,
+    execute_tool_with_context, extract_text_tool_calls, is_read_only_tool, stream_completion,
+    StreamUpdate,
 };
 use crate::runtime_env::mask_output_data;
 use crate::session::{ChatMessage, ContextConfig, MessageRole, ToolCallRecord, ToolStatus};
@@ -767,6 +768,7 @@ async fn run_agent_loop_inner(
                     let name = tc.name.clone();
                     let args = tc.arguments.clone();
                     let id = tc.id.clone();
+                    let ctx_cfg = config.context_config.clone();
                     async move {
                         let (ok, out) = if is_build_phase && is_network_search_tool(&name) {
                             (
@@ -777,7 +779,7 @@ async fn run_agent_loop_inner(
                                 ),
                             )
                         } else {
-                            execute_tool(&name, &args).await
+                            execute_tool_with_context(&name, &args, &ctx_cfg).await
                         };
                         (id, name, args, ok, out)
                     }
@@ -842,7 +844,7 @@ async fn run_agent_loop_inner(
                         ),
                     )
                 } else {
-                    execute_tool(&tc.name, &tc.arguments).await
+                    execute_tool_with_context(&tc.name, &tc.arguments, &config.context_config).await
                 };
                 let key = (tc.name.clone(), tc.arguments.trim().to_string());
                 let total = call_counts.entry(key.clone()).or_insert(0);
