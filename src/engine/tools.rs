@@ -2387,6 +2387,7 @@ pub fn is_read_only_tool(name: &str) -> bool {
             | "record_contradiction"
             | "contradiction"
             | "query_research_board"
+            | "inspect_image"
     )
 }
 
@@ -2410,6 +2411,34 @@ pub async fn execute_tool(name: &str, raw_args: &str) -> (bool, String) {
 
     if lower_name == "spawn_subagent" {
         return crate::engine::subagent::execute_spawn_subagent(args_str).await;
+    }
+
+    if lower_name == "inspect_image" {
+        let p = if let Ok(val) = serde_json::from_str::<serde_json::Value>(args_str) {
+            val.get("path")
+                .or_else(|| val.get("file"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        } else {
+            args_str.trim().trim_matches('"').to_string()
+        };
+        if p.trim().is_empty() {
+            return (false, "inspect_image requires a non-empty 'path' argument.".to_string());
+        }
+        return match crate::session::ChatImageAttachment::from_file_path(Path::new(p.trim())) {
+            Ok(att) => (
+                true,
+                format!(
+                    "[INSPECT_IMAGE_PATH]:{}\nLoaded image ({}x{}, {} KB) for visual inspection.",
+                    p.trim(),
+                    att.width,
+                    att.height,
+                    att.byte_size / 1024
+                ),
+            ),
+            Err(e) => (false, format!("Failed to load image '{}': {}", p.trim(), e)),
+        };
     }
 
     if lower_name == "execute_python"

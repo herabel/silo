@@ -271,6 +271,20 @@ pub fn build_tool_definitions() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "inspect_image",
+                "description": "Loads a local image file (PNG, JPG, WEBP, BMP, GIF) into visual context so you can inspect renders, screenshots, or diagrams directly.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Path to the local image file to inspect."}
+                    },
+                    "required": ["path"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "run_skill",
                 "description": skill_desc,
                 "parameters": {

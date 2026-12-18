@@ -239,6 +239,23 @@ pub fn format_tool_instruction(
     }
 }
 
+fn maybe_attach_inspected_image(name: &str, ok: bool, raw_output: &str, messages: &mut Vec<ChatMessage>) {
+    if ok && name.eq_ignore_ascii_case("inspect_image") {
+        if let Some(first_line) = raw_output.lines().next() {
+            if let Some(path_str) = first_line.strip_prefix("[INSPECT_IMAGE_PATH]:") {
+                if let Ok(att) = crate::session::ChatImageAttachment::from_file_path(
+                    std::path::Path::new(path_str.trim()),
+                ) {
+                    messages.push(ChatMessage::user_with_images(
+                        format!("Visual inspection of `{}`:", path_str.trim()),
+                        vec![att],
+                    ));
+                }
+            }
+        }
+    }
+}
+
 fn process_tool_outcome(
     id: String,
     name: String,
@@ -789,6 +806,7 @@ async fn run_agent_loop_inner(
                             &mut fetch_count,
                         );
                         messages.push(tool_msg.clone());
+                        maybe_attach_inspected_image(&name, ok, &out, &mut messages);
                         let _ = tx.send(AgentEvent::ToolCompleted {
                             tool_id: id,
                             tool_name: name.clone(),
@@ -848,6 +866,7 @@ async fn run_agent_loop_inner(
                     &mut fetch_count,
                 );
                 messages.push(tool_msg.clone());
+                maybe_attach_inspected_image(&tc.name, ok, &out, &mut messages);
                 let _ = tx.send(AgentEvent::ToolCompleted {
                     tool_id: tc.id.clone(),
                     tool_name: tc.name.clone(),

@@ -722,6 +722,7 @@ pub fn extract_text_tool_calls(text: &str) -> Vec<ToolCallInfo> {
         "record_contradiction",
         "query_research_board",
         "spawn_subagent",
+        "inspect_image",
         "run_skill",
     ];
     let lower_text = text.to_lowercase();
@@ -1069,6 +1070,7 @@ pub fn strip_tool_tags(text: &str) -> String {
         "record_contradiction",
         "query_research_board",
         "spawn_subagent",
+        "inspect_image",
         "run_skill",
         "tool_call",
         "function",
