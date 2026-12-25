@@ -6,6 +6,7 @@ mod runtime_env;
 mod session;
 mod theme;
 mod ui_render;
+mod ui_shell;
 mod unicode_text;
 pub mod vault;
 
@@ -53,10 +54,10 @@ fn main() -> eframe::Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1240.0, 820.0])
-            .with_min_inner_size([780.0, 480.0])
+            .with_inner_size([1280.0, 840.0])
+            .with_min_inner_size([820.0, 520.0])
             .with_app_id("silo")
-            .with_title("⚡ Silo — Privacy-First Local AI Workbench"),
+            .with_title("Silo"),
         vsync: false,
         ..Default::default()
     };
