@@ -1,6 +1,7 @@
 use crate::engine::{
-    execute_tool_with_context, fetch_available_models, run_agent_loop, AgentConfig, AgentEvent,
-    ModelInfo, StreamUpdate, DEEP_RESEARCH_DIRECTIVE,
+    apply_session_event, execute_agent_session, execute_tool_with_context, fetch_available_models,
+    parse_slash_command, sync_active_session_image, AgentConfig, AgentEvent, ModelInfo,
+    StreamUpdate,
 };
 use crate::runtime_env::build_configured_system_prompt;
 use crate::session::{
@@ -92,21 +93,6 @@ impl AppConfig {
 const FONT_INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
 const FONT_INTER_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
 const FONT_JETBRAINS_MONO: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
-
-const CALC_DIRECTIVE: &str = r#"[CALC DIRECTIVE]:
-The user requested a Python calculation or script execution. You MUST immediately invoke `execute_python(code)` to compute the exact result.
-Do NOT write raw Python code blocks in chat without calling the `execute_python` tool.
-Once the execution result is returned, present the verified numerical answer."#;
-
-const RUN_DIRECTIVE: &str = r#"[RUN DIRECTIVE]:
-The user requested a host command execution. You MUST immediately invoke `run_command(cmd)` to execute this command on the host.
-Do NOT write shell commands in chat without calling the `run_command` tool.
-Once the execution output is returned, inspect stdout/stderr and present the results."#;
-
-const SKILL_DIRECTIVE: &str = r#"[SKILL DIRECTIVE]:
-The user requested an agent skill execution. You MUST immediately invoke `run_skill(skill, script, args)` to execute the skill script.
-Do NOT write manual code or output conversational filler when a dedicated skill is invoked.
-Once the skill output is returned, review the output and present the result to the user."#;
 
 pub fn split_user_directive(content: &str) -> Option<(&'static str, &'static str, &str, &str)> {
     let (icon, title) = if content.starts_with("DEEP RESEARCH DIRECTIVE:") {
@@ -655,85 +641,34 @@ impl SiloApp {
 
         self.input_text.clear();
 
-        let lower = raw_text.to_lowercase();
-        let is_deep = lower.starts_with("/deep");
-        let is_calc = lower.starts_with("/calc");
-        let is_run = lower.starts_with("/run");
-        let is_skill = lower.starts_with("/skill");
-
         let session_is_deep = self.active_session().is_some_and(|s| s.is_deep_research);
-        let effective_deep = is_deep || session_is_deep;
-
-        let (user_text, directive_opt, forced_tool) = if is_deep {
-            let topic = raw_text[5..].trim().to_string();
-            let effective = if topic.is_empty() {
-                "Conduct a deep technical investigation".to_string()
-            } else {
-                topic
-            };
-            (effective, Some(DEEP_RESEARCH_DIRECTIVE), None)
-        } else if is_skill {
-            let topic = raw_text[6..].trim().to_string();
-            let effective = if topic.is_empty() {
-                "Execute the installed skill".to_string()
-            } else {
-                topic
-            };
-            (
-                effective,
-                Some(SKILL_DIRECTIVE),
-                Some("run_skill".to_string()),
-            )
-        } else if session_is_deep {
-            // Continuation turn in a persistent Deep Research session:
-            // don't reinject the massive directive, keep user input natural while preserving tool mode
-            (raw_text, None, None)
-        } else if is_calc {
-            let code_or_topic = raw_text[5..].trim().to_string();
-            let effective = if code_or_topic.is_empty() {
-                "Calculate and run Python computation".to_string()
-            } else {
-                code_or_topic
-            };
-            (
-                effective,
-                Some(CALC_DIRECTIVE),
-                Some("execute_python".to_string()),
-            )
-        } else if is_run {
-            let cmd_or_topic = raw_text[4..].trim().to_string();
-            let effective = if cmd_or_topic.is_empty() {
-                "Execute host shell command".to_string()
-            } else {
-                cmd_or_topic
-            };
-            (
-                effective,
-                Some(RUN_DIRECTIVE),
-                Some("run_command".to_string()),
-            )
-        } else if raw_text.is_empty() && !images.is_empty() {
-            ("Please analyze the attached image.".to_string(), None, None)
+        let parsed = if raw_text.is_empty() && !images.is_empty() {
+            crate::engine::ParsedSlashCommand {
+                user_text: "Please analyze the attached image.".to_string(),
+                directive: None,
+                forced_tool: None,
+                is_deep: session_is_deep,
+            }
         } else {
-            (raw_text, None, None)
+            parse_slash_command(&raw_text, session_is_deep)
         };
 
-        self.is_deep_active = effective_deep;
-        self.forced_tool = forced_tool;
+        self.is_deep_active = parsed.is_deep;
+        self.forced_tool = parsed.forced_tool;
 
-        if effective_deep {
-            crate::engine::init_global_research_board(&user_text);
+        if parsed.is_deep {
+            crate::engine::init_global_research_board(&parsed.user_text);
         }
 
         // Append user message (and directive if applicable)
         if let Some(sess) = self.active_session_mut() {
-            if effective_deep {
+            if parsed.is_deep {
                 sess.is_deep_research = true;
             }
-            let final_user_text = if let Some(directive) = directive_opt {
-                format!("{}\n\n---\n\n{}", directive, user_text)
+            let final_user_text = if let Some(directive) = parsed.directive {
+                format!("{}\n\n---\n\n{}", directive, parsed.user_text)
             } else {
-                user_text
+                parsed.user_text
             };
             sess.messages
                 .push(ChatMessage::user_with_images(&final_user_text, images));
@@ -743,6 +678,25 @@ impl SiloApp {
         self.save_active_session();
 
         self.start_generation();
+    }
+
+    fn resolve_routed_endpoint(&self, instance_id: &str) -> (String, Option<String>) {
+        let default_key = if self.api_key.trim().is_empty() {
+            None
+        } else {
+            Some(self.api_key.trim().to_string())
+        };
+        if instance_id != "primary" {
+            if let Ok(reg) = crate::engine::router::GLOBAL_INSTANCE_REGISTRY.read() {
+                if let Some(inst) = reg.get(instance_id) {
+                    return (
+                        inst.base_url.clone(),
+                        inst.api_key.clone().or(default_key),
+                    );
+                }
+            }
+        }
+        (self.server_url.clone(), default_key)
     }
 
     pub fn start_generation(&mut self) {
@@ -768,12 +722,7 @@ impl SiloApp {
         let messages = sess.messages.clone();
 
         // Register active image bytes in secure in-memory context for tools
-        let active_img_bytes = sess
-            .messages
-            .iter()
-            .rev()
-            .find_map(|m| m.images.first().and_then(|img| img.raw_bytes()));
-        crate::engine::set_active_session_image(active_img_bytes);
+        sync_active_session_image(&sess.messages);
 
         let forced_tool = self.forced_tool.take();
 
@@ -795,50 +744,8 @@ impl SiloApp {
             } => {
                 sess.routing.pinned_instance_id = Some(instance_id.clone());
                 self.process_logs
-                    .push(format!("◈ [Router] Affinity: {} ({})", instance_id, reason));
-                if let Ok(reg) = crate::engine::router::GLOBAL_INSTANCE_REGISTRY.read() {
-                    if let Some(inst) = reg.get(&instance_id) {
-                        if instance_id == "primary" {
-                            (
-                                self.server_url.clone(),
-                                if self.api_key.trim().is_empty() {
-                                    None
-                                } else {
-                                    Some(self.api_key.trim().to_string())
-                                },
-                            )
-                        } else {
-                            (
-                                inst.base_url.clone(),
-                                inst.api_key.clone().or_else(|| {
-                                    if self.api_key.trim().is_empty() {
-                                        None
-                                    } else {
-                                        Some(self.api_key.trim().to_string())
-                                    }
-                                }),
-                            )
-                        }
-                    } else {
-                        (
-                            self.server_url.clone(),
-                            if self.api_key.trim().is_empty() {
-                                None
-                            } else {
-                                Some(self.api_key.trim().to_string())
-                            },
-                        )
-                    }
-                } else {
-                    (
-                        self.server_url.clone(),
-                        if self.api_key.trim().is_empty() {
-                            None
-                        } else {
-                            Some(self.api_key.trim().to_string())
-                        },
-                    )
-                }
+                    .push(format!("[Router] Affinity: {} ({})", instance_id, reason));
+                self.resolve_routed_endpoint(&instance_id)
             }
             crate::engine::router::RoutingAction::EvictAndSwitch {
                 old_instance_id,
@@ -846,114 +753,23 @@ impl SiloApp {
                 reason,
             } => {
                 self.process_logs.push(format!(
-                    "◈ [Router] SLA Eviction: {} -> {} ({:?})",
+                    "[Router] SLA Eviction: {} -> {} ({:?})",
                     old_instance_id, new_instance_id, reason
                 ));
                 sess.routing.pinned_instance_id = Some(new_instance_id.clone());
                 sess.routing.consecutive_slow_turns = 0;
-                if let Ok(reg) = crate::engine::router::GLOBAL_INSTANCE_REGISTRY.read() {
-                    if let Some(inst) = reg.get(&new_instance_id) {
-                        if new_instance_id == "primary" {
-                            (
-                                self.server_url.clone(),
-                                if self.api_key.trim().is_empty() {
-                                    None
-                                } else {
-                                    Some(self.api_key.trim().to_string())
-                                },
-                            )
-                        } else {
-                            (
-                                inst.base_url.clone(),
-                                inst.api_key.clone().or_else(|| {
-                                    if self.api_key.trim().is_empty() {
-                                        None
-                                    } else {
-                                        Some(self.api_key.trim().to_string())
-                                    }
-                                }),
-                            )
-                        }
-                    } else {
-                        (
-                            self.server_url.clone(),
-                            if self.api_key.trim().is_empty() {
-                                None
-                            } else {
-                                Some(self.api_key.trim().to_string())
-                            },
-                        )
-                    }
-                } else {
-                    (
-                        self.server_url.clone(),
-                        if self.api_key.trim().is_empty() {
-                            None
-                        } else {
-                            Some(self.api_key.trim().to_string())
-                        },
-                    )
-                }
+                self.resolve_routed_endpoint(&new_instance_id)
             }
             crate::engine::router::RoutingAction::InitialSelection { instance_id } => {
                 sess.routing.pinned_instance_id = Some(instance_id.clone());
                 self.process_logs
-                    .push(format!("◈ [Router] Instance selection: {}", instance_id));
-                if let Ok(reg) = crate::engine::router::GLOBAL_INSTANCE_REGISTRY.read() {
-                    if let Some(inst) = reg.get(&instance_id) {
-                        if instance_id == "primary" {
-                            (
-                                self.server_url.clone(),
-                                if self.api_key.trim().is_empty() {
-                                    None
-                                } else {
-                                    Some(self.api_key.trim().to_string())
-                                },
-                            )
-                        } else {
-                            (
-                                inst.base_url.clone(),
-                                inst.api_key.clone().or_else(|| {
-                                    if self.api_key.trim().is_empty() {
-                                        None
-                                    } else {
-                                        Some(self.api_key.trim().to_string())
-                                    }
-                                }),
-                            )
-                        }
-                    } else {
-                        (
-                            self.server_url.clone(),
-                            if self.api_key.trim().is_empty() {
-                                None
-                            } else {
-                                Some(self.api_key.trim().to_string())
-                            },
-                        )
-                    }
-                } else {
-                    (
-                        self.server_url.clone(),
-                        if self.api_key.trim().is_empty() {
-                            None
-                        } else {
-                            Some(self.api_key.trim().to_string())
-                        },
-                    )
-                }
+                    .push(format!("[Router] Instance selection: {}", instance_id));
+                self.resolve_routed_endpoint(&instance_id)
             }
             crate::engine::router::RoutingAction::FallbackDefault { reason } => {
                 self.process_logs
-                    .push(format!("◈ [Router] Default endpoint ({})", reason));
-                (
-                    self.server_url.clone(),
-                    if self.api_key.trim().is_empty() {
-                        None
-                    } else {
-                        Some(self.api_key.trim().to_string())
-                    },
-                )
+                    .push(format!("[Router] Default endpoint ({})", reason));
+                self.resolve_routed_endpoint("primary")
             }
         };
 
@@ -975,19 +791,8 @@ impl SiloApp {
         agent_cfg.subagent_concurrency = self.subagent_concurrency.max(1);
 
         let is_persistent = self.persistent_mode;
-        let persistent_query = messages
-            .iter()
-            .rev()
-            .find(|m| m.role == crate::session::MessageRole::User)
-            .map(|m| m.content.clone())
-            .unwrap_or_default();
-
         self.tokio_handle.spawn(async move {
-            if is_persistent && !persistent_query.trim().is_empty() {
-                crate::engine::run_persistent_loop(&persistent_query, agent_cfg, 4, tx, cancel_token).await;
-            } else {
-                run_agent_loop(messages, agent_cfg, tx, cancel_token).await;
-            }
+            execute_agent_session(messages, agent_cfg, is_persistent, None, tx, cancel_token).await;
         });
 
         self.status_message = "Generating...".to_string();
@@ -1053,6 +858,12 @@ impl SiloApp {
         let mut needs_save = false;
 
         for event in events {
+            if let Some(sess) = self.active_session_mut() {
+                if apply_session_event(sess, &event) {
+                    needs_save = true;
+                }
+            }
+
             match event {
                 AgentEvent::StepStarted {
                     step,
@@ -1071,29 +882,16 @@ impl SiloApp {
                         format!("Step [{}/{}]...", step, max_steps)
                     };
                 }
-                AgentEvent::SynthesisPhaseEntered { mandate_message } => {
+                AgentEvent::SynthesisPhaseEntered { .. } => {
                     self.process_logs.push(
                         "[Synthesis Phase]: Research complete, synthesizing final dossier."
                             .to_string(),
                     );
-                    if let Some(sess) = self.active_session_mut() {
-                        sess.messages.push(mandate_message);
-                        sess.updated_at = chrono::Utc::now();
-                    }
-                    needs_save = true;
                     self.status_message = "Synthesizing final dossier...".to_string();
                 }
-                AgentEvent::EvidenceBoardInjected {
-                    chars,
-                    system_message,
-                } => {
+                AgentEvent::EvidenceBoardInjected { chars, .. } => {
                     self.process_logs
                         .push(format!("[Evidence Board]: Injected {} chars.", chars));
-                    if let Some(sess) = self.active_session_mut() {
-                        sess.messages.push(system_message);
-                        sess.updated_at = chrono::Utc::now();
-                    }
-                    needs_save = true;
                 }
                 AgentEvent::Stream(su) => match su {
                     StreamUpdate::Token(t) => {
@@ -1155,28 +953,14 @@ impl SiloApp {
                 AgentEvent::Notice(msg) => {
                     self.process_logs.push(msg);
                 }
-                AgentEvent::NudgeMessages {
-                    assistant,
-                    follow_up,
-                } => {
-                    if let Some(sess) = self.active_session_mut() {
-                        sess.messages.push(assistant);
-                        sess.messages.push(follow_up);
-                        sess.updated_at = chrono::Utc::now();
-                    }
-                    needs_save = true;
+                AgentEvent::NudgeMessages { .. } => {
                     self.live_content.clear();
                     self.live_thinking.clear();
                     self.live_tool_draft.clear();
                 }
                 AgentEvent::AssistantToolMessage(msg) => {
-                    self.pending_tool_calls = msg.tool_calls.clone();
+                    self.pending_tool_calls = msg.tool_calls;
                     self.show_process_panel = true;
-                    if let Some(sess) = self.active_session_mut() {
-                        sess.messages.push(msg);
-                        sess.updated_at = chrono::Utc::now();
-                    }
-                    needs_save = true;
                     self.live_content.clear();
                     self.live_thinking.clear();
                     self.live_tool_draft.clear();
@@ -1199,11 +983,10 @@ impl SiloApp {
                     ok,
                     raw_output,
                     masked_output,
-                    tool_message,
+                    ..
                 } => {
                     self.process_logs
-                        .push(format!("[Tool {}]:
-{}", tool_name, raw_output));
+                        .push(format!("[Tool {}]:\n{}", tool_name, raw_output));
 
                     if let Some(tc) = self.pending_tool_calls.iter_mut().find(|t| t.id == tool_id)
                     {
@@ -1212,57 +995,10 @@ impl SiloApp {
                         } else {
                             ToolStatus::Failed
                         };
-                        tc.output = Some(masked_output.clone());
+                        tc.output = Some(masked_output);
                     }
-
-                    if let Some(sess) = self.active_session_mut() {
-                        let mut target_asst_idx = None;
-                        for (idx, msg) in sess.messages.iter_mut().enumerate().rev() {
-                            if msg.role == MessageRole::Assistant {
-                                if let Some(tc) = msg.tool_calls.iter_mut().find(|t| t.id == tool_id)
-                                {
-                                    tc.status = if ok {
-                                        ToolStatus::Success
-                                    } else {
-                                        ToolStatus::Failed
-                                    };
-                                    tc.output = Some(masked_output.clone());
-                                    target_asst_idx = Some(idx);
-                                    break;
-                                }
-                            }
-                        }
-
-                        if let Some(asst_idx) = target_asst_idx {
-                            let tool_order: Vec<String> = sess.messages[asst_idx]
-                                .tool_calls
-                                .iter()
-                                .map(|tc| tc.id.clone())
-                                .collect();
-                            sess.messages.push(tool_message);
-                            let start_idx = asst_idx + 1;
-                            let end_idx = sess.messages.len();
-                            if start_idx < end_idx {
-                                sess.messages[start_idx..end_idx].sort_by_key(|m| {
-                                    m.tool_call_id
-                                        .as_ref()
-                                        .and_then(|id| tool_order.iter().position(|x| x == id))
-                                        .unwrap_or(usize::MAX)
-                                });
-                            }
-                        } else {
-                            sess.messages.push(tool_message);
-                        }
-                        sess.updated_at = chrono::Utc::now();
-                    }
-                    needs_save = true;
                 }
-                AgentEvent::AssistantFinalMessage(msg) => {
-                    if let Some(sess) = self.active_session_mut() {
-                        sess.messages.push(msg);
-                        sess.updated_at = chrono::Utc::now();
-                    }
-                    needs_save = true;
+                AgentEvent::AssistantFinalMessage(_) => {
                     self.live_content.clear();
                     self.live_thinking.clear();
                     self.live_tool_draft.clear();
@@ -1288,10 +1024,7 @@ impl SiloApp {
                                 None,
                             );
                         }
-                        sess.messages
-                            .push(ChatMessage::assistant(format!("[Error] {}", err), None));
                     }
-                    needs_save = true;
                     self.status_message = format!("Error: {}", err);
                     finish_stream = true;
                 }

@@ -732,6 +732,26 @@ impl SessionManager {
         sessions
     }
 
+    pub fn load_session(&self, id_or_prefix: &str) -> Option<Session> {
+        let needle = id_or_prefix.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        let all = self.load_all_sessions();
+        if let Some(exact) = all.iter().find(|s| s.id == needle) {
+            return Some(exact.clone());
+        }
+        let matches: Vec<&Session> = all
+            .iter()
+            .filter(|s| s.id.starts_with(needle))
+            .collect();
+        if matches.len() == 1 {
+            Some(matches[0].clone())
+        } else {
+            None
+        }
+    }
+
     pub fn delete_session(&self, id: &str) -> bool {
         let silo_path = self.storage_dir.join(format!("{}.silo", id));
         let json_path = self.storage_dir.join(format!("{}.json", id));
