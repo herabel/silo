@@ -23,17 +23,7 @@ fn main() -> eframe::Result<()> {
     }
 
     let is_mcp = args.iter().any(|a| a == "--mcp" || a == "-mcp");
-    let is_headless = args.iter().any(|a| {
-        a == "--headless"
-            || a == "--test-tools"
-            || a == "-t"
-            || a == "--prompt"
-            || a == "-p"
-            || a == "--deep"
-            || a == "-d"
-            || a == "--eval"
-            || a == "-e"
-    });
+    let is_headless = headless::is_headless_invocation(&args);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -46,7 +36,10 @@ fn main() -> eframe::Result<()> {
     }
 
     if is_headless {
-        rt.block_on(headless::run_headless(args));
+        let code = rt.block_on(headless::run_headless(args));
+        if code != 0 {
+            std::process::exit(code);
+        }
         return Ok(());
     }
 
