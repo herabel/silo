@@ -445,6 +445,7 @@ impl Session {
 
 use crate::vault::VaultKey;
 
+#[derive(Clone)]
 pub struct SessionManager {
     pub storage_dir: PathBuf,
     pub vault_key: Option<VaultKey>,
@@ -490,6 +491,47 @@ impl From<ContextConfigV1> for ContextConfig {
 }
 
 #[derive(Deserialize)]
+struct ContextConfigV2 {
+    pub enable_system_prompt: bool,
+    pub enable_temporal_anchor: bool,
+    pub spoof_datetime: String,
+    pub enable_host_env: bool,
+    pub spoof_os: String,
+    pub spoof_arch: String,
+    pub spoof_cwd: String,
+    pub spoof_user_home: String,
+    pub enable_tools: bool,
+    pub mask_tool_outputs: bool,
+    pub custom_system_prompt: String,
+    pub custom_prompt_mode: CustomPromptMode,
+    pub context_window_tokens: usize,
+    pub max_output_tokens: usize,
+}
+
+impl From<ContextConfigV2> for ContextConfig {
+    fn from(c: ContextConfigV2) -> Self {
+        Self {
+            enable_system_prompt: c.enable_system_prompt,
+            enable_temporal_anchor: c.enable_temporal_anchor,
+            spoof_datetime: c.spoof_datetime,
+            enable_host_env: c.enable_host_env,
+            spoof_os: c.spoof_os,
+            spoof_arch: c.spoof_arch,
+            spoof_cwd: c.spoof_cwd,
+            spoof_user_home: c.spoof_user_home,
+            enable_tools: c.enable_tools,
+            mask_tool_outputs: c.mask_tool_outputs,
+            security_level: SecurityLevel::Unrestricted,
+            workspace_dir: String::new(),
+            custom_system_prompt: c.custom_system_prompt,
+            custom_prompt_mode: c.custom_prompt_mode,
+            context_window_tokens: c.context_window_tokens,
+            max_output_tokens: c.max_output_tokens,
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct SessionV1 {
     pub id: String,
     pub title: String,
@@ -522,18 +564,50 @@ struct SessionV3 {
     pub updated_at: DateTime<Utc>,
     pub messages: Vec<ChatMessage>,
     pub active_model: String,
-    pub context_config: ContextConfig,
+    pub context_config: ContextConfigV2,
     pub is_deep_research: bool,
     pub routing: crate::engine::router::ConversationRouting,
 }
 
+#[derive(Deserialize)]
+struct SessionV4Legacy {
+    pub id: String,
+    pub title: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub messages: Vec<ChatMessage>,
+    pub active_model: String,
+    pub context_config: ContextConfigV2,
+    pub is_deep_research: bool,
+    pub routing: crate::engine::router::ConversationRouting,
+    pub scratchpad: String,
+    pub research_board: Option<crate::engine::research_board::ResearchBoard>,
+}
+
 pub fn deserialize_session_with_fallbacks(bytes: &[u8]) -> Option<Session> {
-    // 1. Try current format (V4)
+    // 1. Try current format (V5 with SecurityLevel + workspace_dir)
     if let Ok(sess) = postcard::from_bytes::<Session>(bytes) {
         return Some(sess);
     }
 
-    // 2. Try V3 (had ContextConfig + routing, before scratchpad + research_board)
+    // 2. Try V4 legacy (had scratchpad + research_board, ContextConfigV2 without security_level/workspace_dir)
+    if let Ok(v4) = postcard::from_bytes::<SessionV4Legacy>(bytes) {
+        return Some(Session {
+            id: v4.id,
+            title: v4.title,
+            created_at: v4.created_at,
+            updated_at: v4.updated_at,
+            messages: v4.messages,
+            active_model: v4.active_model,
+            context_config: v4.context_config.into(),
+            is_deep_research: v4.is_deep_research,
+            routing: v4.routing,
+            scratchpad: v4.scratchpad,
+            research_board: v4.research_board,
+        });
+    }
+
+    // 3. Try V3 (had ContextConfigV2 + routing, before scratchpad + research_board)
     if let Ok(v3) = postcard::from_bytes::<SessionV3>(bytes) {
         return Some(Session {
             id: v3.id,
@@ -542,7 +616,7 @@ pub fn deserialize_session_with_fallbacks(bytes: &[u8]) -> Option<Session> {
             updated_at: v3.updated_at,
             messages: v3.messages,
             active_model: v3.active_model,
-            context_config: v3.context_config,
+            context_config: v3.context_config.into(),
             is_deep_research: v3.is_deep_research,
             routing: v3.routing,
             scratchpad: String::new(),
