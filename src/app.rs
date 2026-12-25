@@ -532,8 +532,11 @@ impl SiloApp {
             sess.scratchpad = scratch;
             sess.research_board = board;
         }
-        if let Some(sess) = self.active_session() {
-            let _ = self.session_manager.save_session(sess);
+        if let Some(sess) = self.active_session().cloned() {
+            let mgr = self.session_manager.clone();
+            self.tokio_handle.spawn_blocking(move || {
+                let _ = mgr.save_session(&sess);
+            });
         }
     }
 
@@ -1134,6 +1137,7 @@ impl SiloApp {
         }
 
         let mut finish_stream = false;
+        let mut needs_save = false;
 
         for event in events {
             match event {
@@ -1163,7 +1167,7 @@ impl SiloApp {
                         sess.messages.push(mandate_message);
                         sess.updated_at = chrono::Utc::now();
                     }
-                    self.save_active_session();
+                    needs_save = true;
                     self.status_message = "Synthesizing final dossier...".to_string();
                 }
                 AgentEvent::EvidenceBoardInjected {
@@ -1176,7 +1180,7 @@ impl SiloApp {
                         sess.messages.push(system_message);
                         sess.updated_at = chrono::Utc::now();
                     }
-                    self.save_active_session();
+                    needs_save = true;
                 }
                 AgentEvent::Stream(su) => match su {
                     StreamUpdate::Token(t) => {
@@ -1247,7 +1251,7 @@ impl SiloApp {
                         sess.messages.push(follow_up);
                         sess.updated_at = chrono::Utc::now();
                     }
-                    self.save_active_session();
+                    needs_save = true;
                     self.live_content.clear();
                     self.live_thinking.clear();
                     self.live_tool_draft.clear();
@@ -1259,7 +1263,7 @@ impl SiloApp {
                         sess.messages.push(msg);
                         sess.updated_at = chrono::Utc::now();
                     }
-                    self.save_active_session();
+                    needs_save = true;
                     self.live_content.clear();
                     self.live_thinking.clear();
                     self.live_tool_draft.clear();
@@ -1338,14 +1342,14 @@ impl SiloApp {
                         }
                         sess.updated_at = chrono::Utc::now();
                     }
-                    self.save_active_session();
+                    needs_save = true;
                 }
                 AgentEvent::AssistantFinalMessage(msg) => {
                     if let Some(sess) = self.active_session_mut() {
                         sess.messages.push(msg);
                         sess.updated_at = chrono::Utc::now();
                     }
-                    self.save_active_session();
+                    needs_save = true;
                     self.live_content.clear();
                     self.live_thinking.clear();
                     self.live_tool_draft.clear();
@@ -1374,7 +1378,7 @@ impl SiloApp {
                         sess.messages
                             .push(ChatMessage::assistant(format!("[Error] {}", err), None));
                     }
-                    self.save_active_session();
+                    needs_save = true;
                     self.status_message = format!("Error: {}", err);
                     finish_stream = true;
                 }
@@ -1387,6 +1391,15 @@ impl SiloApp {
                     finish_stream = true;
                 }
             }
+        }
+
+        if self.process_logs.len() > 200 {
+            let excess = self.process_logs.len() - 200;
+            self.process_logs.drain(0..excess);
+        }
+
+        if needs_save || finish_stream {
+            self.save_active_session();
         }
 
         if finish_stream {
@@ -1754,7 +1767,7 @@ impl eframe::App for SiloApp {
         }
 
         if let Some(rx) = &mut self.tool_rx {
-            ctx.request_repaint();
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
             let mut completed = Vec::new();
             loop {
                 match rx.try_recv() {
@@ -1787,7 +1800,7 @@ impl eframe::App for SiloApp {
         }
 
         if self.is_generating {
-            ctx.request_repaint();
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
 
         // 1. TOP NAVIGATION & STATUS BAR (Antigravity/Linear sleek menu bar)

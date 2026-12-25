@@ -54,7 +54,9 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1240.0, 820.0])
             .with_min_inner_size([780.0, 480.0])
+            .with_app_id("silo")
             .with_title("⚡ Silo — Privacy-First Local AI Workbench"),
+        vsync: false,
         ..Default::default()
     };
 
