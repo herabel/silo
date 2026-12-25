@@ -4,6 +4,7 @@ mod headless;
 mod mcp;
 mod runtime_env;
 mod session;
+mod theme;
 mod ui_render;
 mod unicode_text;
 pub mod vault;
