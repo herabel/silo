@@ -1,6 +1,6 @@
 use crate::engine::{
     get_active_scratchpad, run_agent_loop, with_task_research_board, with_task_scratchpad,
-    AgentConfig, AgentEvent,
+    AgentConfig, AgentEvent, StreamUpdate,
 };
 use crate::session::{ChatMessage, ContextConfig};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -53,6 +53,7 @@ You are the Coordinator / Manager sector of Silo. Your job is to plan, delegate,
 1. On Step 1, write a concrete checklist of sub-tasks into `scratchpad(action="set", content="- [ ] ...")`.
 2. Delegate actual implementation, investigation, or file edits to isolated workers via `spawn_subagent(role="worker"|"coder"|"researcher", task="...", effort="low"|"high")`.
    - Each subagent starts with a fresh, clean context and sees ONLY the `task` string you provide. Include exact file paths, constraints, and what "done" looks like.
+   - `spawn_subagent` returns the worker's full report directly in the tool output. Do NOT ask workers to write temporary handoff files in `/tmp` (e.g. `/tmp/research_*.md`) and do NOT call `read_file` on `/tmp/*.md`—use the returned `Subagent Report` directly.
    - Keep your own context clean: do not do heavy multi-step coding inline when a worker can do it in an isolated context.
 3. After workers finish, invoke `spawn_subagent(role="verifier", read_only=true, task="...")` to independently verify tests, builds, or claims.
 4. Update `scratchpad` to mark verified items `- [x]`.
@@ -152,11 +153,41 @@ async fn run_subagent_once(
                 let runner = Box::pin(run_agent_loop(msgs, child_cfg, sub_tx, cancel));
                 let collector = async {
                     let mut final_text = String::new();
+                    let mut streamed_text = String::new();
+                    let mut tool_summaries: Vec<String> = Vec::new();
                     let mut error_text: Option<String> = None;
                     let mut steps = 0usize;
                     while let Some(ev) = sub_rx.recv().await {
                         match ev {
-                            AgentEvent::StepStarted { step, .. } => steps = step,
+                            AgentEvent::StepStarted { step, .. } => {
+                                steps = step;
+                                streamed_text.clear();
+                            }
+                            AgentEvent::Stream(StreamUpdate::Token(t)) => {
+                                streamed_text.push_str(&t);
+                            }
+                            AgentEvent::Stream(StreamUpdate::Finished { full_content, .. }) => {
+                                if !full_content.trim().is_empty() {
+                                    streamed_text = full_content;
+                                }
+                            }
+                            AgentEvent::ToolCompleted {
+                                tool_name,
+                                ok,
+                                masked_output,
+                                ..
+                            } => {
+                                let preview: String = masked_output.chars().take(1200).collect();
+                                tool_summaries.push(format!(
+                                    "[{} | {}]: {}",
+                                    tool_name,
+                                    if ok { "OK" } else { "ERR" },
+                                    preview
+                                ));
+                                if tool_summaries.len() > 6 {
+                                    tool_summaries.remove(0);
+                                }
+                            }
                             AgentEvent::AssistantFinalMessage(m) => final_text = m.content,
                             AgentEvent::Error(e) => {
                                 error_text = Some(e);
@@ -168,6 +199,22 @@ async fn run_subagent_once(
                             }
                             AgentEvent::Done => break,
                             _ => {}
+                        }
+                    }
+                    if final_text.trim().is_empty() {
+                        if !streamed_text.trim().is_empty() {
+                            final_text = streamed_text;
+                        } else if !tool_summaries.is_empty() {
+                            final_text = format!(
+                                "[Subagent reached max_steps ({}) before final summary. Recent tool outputs]:\n{}",
+                                steps,
+                                tool_summaries.join("\n\n")
+                            );
+                        } else {
+                            final_text = format!(
+                                "[Subagent completed {} step(s) with no text output.]",
+                                steps
+                            );
                         }
                     }
                     (final_text, error_text, steps)
@@ -347,11 +394,29 @@ pub async fn run_persistent_loop(
             let tx_fwd = tx.clone();
             let forwarder = async move {
                 let mut final_msg: Option<ChatMessage> = None;
+                let mut round_msgs: Vec<ChatMessage> = Vec::new();
                 let mut had_err = false;
                 while let Some(ev) = round_rx.recv().await {
                     match ev {
+                        AgentEvent::AssistantToolMessage(ref m) => {
+                            round_msgs.push(m.clone());
+                            let _ = tx_fwd.send(ev);
+                        }
+                        AgentEvent::ToolCompleted {
+                            ref tool_message, ..
+                        } => {
+                            round_msgs.push(tool_message.clone());
+                            let _ = tx_fwd.send(ev);
+                        }
+                        AgentEvent::EvidenceBoardInjected {
+                            ref system_message, ..
+                        } => {
+                            round_msgs.push(system_message.clone());
+                            let _ = tx_fwd.send(ev);
+                        }
                         AgentEvent::AssistantFinalMessage(ref m) => {
                             final_msg = Some(m.clone());
+                            round_msgs.push(m.clone());
                             let _ = tx_fwd.send(ev);
                         }
                         AgentEvent::Error(_) => {
@@ -369,10 +434,10 @@ pub async fn run_persistent_loop(
                         }
                     }
                 }
-                (final_msg, had_err)
+                (final_msg, round_msgs, had_err)
             };
 
-            let (_, (final_msg, had_err)) = tokio::join!(runner, forwarder);
+            let (_, (final_msg, round_msgs, had_err)) = tokio::join!(runner, forwarder);
             if cancel_token.is_cancelled() || had_err {
                 return;
             }
@@ -381,9 +446,7 @@ pub async fn run_persistent_loop(
                 .as_ref()
                 .map(|m| m.content.clone())
                 .unwrap_or_default();
-            if let Some(m) = final_msg {
-                manager_messages.push(m);
-            }
+            manager_messages.extend(round_msgs);
 
             let sp = get_active_scratchpad();
             let has_open_items = sp.contains("- [ ]");
