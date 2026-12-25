@@ -1,4 +1,5 @@
-use eframe::egui::{self, Color32, Frame, Margin, RichText, Rounding, Stroke};
+use crate::theme::{self, *};
+use eframe::egui::{self, Color32, Frame, Margin, Pos2, Rect, RichText, Rounding, Stroke, Vec2};
 
 #[derive(Debug, Clone)]
 pub enum ContentSegment {
@@ -17,6 +18,7 @@ pub enum TextBlock {
         rows: Vec<Vec<String>>,
     },
     Divider,
+    Blockquote(String),
     ListItem {
         bullet: String,
         text: String,
@@ -53,7 +55,7 @@ pub fn parse_markdown_segments(input: &str) -> Vec<ContentSegment> {
                 let code_content = input[code_start..code_start + fence_end].trim_end_matches('\n');
                 segments.push(ContentSegment::CodeBlock {
                     language: if lang.is_empty() {
-                        "code".to_string()
+                        "text".to_string()
                     } else {
                         lang
                     },
@@ -64,7 +66,7 @@ pub fn parse_markdown_segments(input: &str) -> Vec<ContentSegment> {
                 let code_content = input[code_start..].trim_end_matches('\n');
                 segments.push(ContentSegment::CodeBlock {
                     language: if lang.is_empty() {
-                        "code".to_string()
+                        "text".to_string()
                     } else {
                         lang
                     },
@@ -111,7 +113,7 @@ pub fn append_rich_spans(
         }
 
         let font_id = if code {
-            egui::FontId::new(base_size - 1.0, egui::FontFamily::Monospace)
+            egui::FontId::new((base_size - 1.0).max(11.5), egui::FontFamily::Monospace)
         } else if bold {
             egui::FontId::new(base_size, egui::FontFamily::Name("bold".into()))
         } else {
@@ -119,17 +121,17 @@ pub fn append_rich_spans(
         };
 
         let color = if code {
-            Color32::from_rgb(56, 189, 248)
+            CODE_INLINE_TEXT
         } else if bold {
-            Color32::from_rgb(255, 255, 255)
+            TEXT_PRIMARY
         } else if italic {
-            Color32::from_rgb(203, 213, 225)
+            TEXT_MUTED
         } else {
             base_color
         };
 
         let background = if code {
-            Color32::from_rgb(28, 36, 48)
+            BG_INLINE_CODE
         } else {
             Color32::TRANSPARENT
         };
@@ -149,7 +151,6 @@ pub fn append_rich_spans(
     };
 
     while i < len {
-        // 1. Inline code: `...`
         if chars[i] == '`' {
             flush(job, &mut current_text, is_bold, is_italic, is_code);
             is_code = !is_code;
@@ -158,7 +159,6 @@ pub fn append_rich_spans(
         }
 
         if !is_code {
-            // 2. Bold: **...** or __...__
             if (chars[i] == '*' && i + 1 < len && chars[i + 1] == '*')
                 || (chars[i] == '_' && i + 1 < len && chars[i + 1] == '_')
             {
@@ -168,7 +168,6 @@ pub fn append_rich_spans(
                 continue;
             }
 
-            // 3. Italic: *...* or _..._
             if chars[i] == '*' || chars[i] == '_' {
                 flush(job, &mut current_text, is_bold, is_italic, is_code);
                 is_italic = !is_italic;
@@ -219,11 +218,9 @@ pub fn compute_column_widths(
         return Vec::new();
     }
 
-    // Usable width inside frame (accounting for padding and inter-column spacing)
-    let total_spacing = spacing * (num_cols as f32 - 1.0) + 24.0;
+    let total_spacing = spacing * (num_cols as f32 - 1.0) + 28.0;
     let net_width = (total_available_width - total_spacing).max(num_cols as f32 * 110.0);
 
-    // Calculate content length weight for each column
     let mut weights = Vec::with_capacity(num_cols);
     for col_idx in 0..num_cols {
         let mut max_len = headers[col_idx].chars().count();
@@ -274,7 +271,7 @@ pub fn parse_text_blocks(raw_text: &str) -> Vec<TextBlock> {
             continue;
         }
 
-        // Table detection: line starts and ends with '|'
+        // Table detection
         if line.starts_with('|') && line.ends_with('|') && line.matches('|').count() >= 2 {
             let mut table_lines = Vec::new();
             while i < num_lines
@@ -321,32 +318,48 @@ pub fn parse_text_blocks(raw_text: &str) -> Vec<TextBlock> {
             continue;
         }
 
+        // Blockquote
+        if let Some(rest) = line.strip_prefix("> ") {
+            let mut q_lines = vec![rest.trim()];
+            i += 1;
+            while i < num_lines {
+                if let Some(next_q) = lines[i].trim().strip_prefix("> ") {
+                    q_lines.push(next_q.trim());
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            blocks.push(TextBlock::Blockquote(q_lines.join(" ")));
+            continue;
+        }
+
         // Headings
-        if line.starts_with("# ") {
+        if let Some(rest) = line.strip_prefix("# ") {
             blocks.push(TextBlock::Heading {
                 level: 1,
-                text: line[2..].trim().to_string(),
+                text: rest.trim().to_string(),
             });
             i += 1;
             continue;
-        } else if line.starts_with("## ") {
+        } else if let Some(rest) = line.strip_prefix("## ") {
             blocks.push(TextBlock::Heading {
                 level: 2,
-                text: line[3..].trim().to_string(),
+                text: rest.trim().to_string(),
             });
             i += 1;
             continue;
-        } else if line.starts_with("### ") {
+        } else if let Some(rest) = line.strip_prefix("### ") {
             blocks.push(TextBlock::Heading {
                 level: 3,
-                text: line[4..].trim().to_string(),
+                text: rest.trim().to_string(),
             });
             i += 1;
             continue;
-        } else if line.starts_with("#### ") {
+        } else if let Some(rest) = line.strip_prefix("#### ") {
             blocks.push(TextBlock::Heading {
                 level: 4,
-                text: line[5..].trim().to_string(),
+                text: rest.trim().to_string(),
             });
             i += 1;
             continue;
@@ -380,6 +393,7 @@ pub fn parse_text_blocks(raw_text: &str) -> Vec<TextBlock> {
             if next_line.is_empty()
                 || next_line.starts_with('#')
                 || next_line.starts_with('|')
+                || next_line.starts_with("> ")
                 || next_line.starts_with("- ")
                 || next_line.starts_with("* ")
                 || next_line == "---"
@@ -408,63 +422,119 @@ pub fn render_message_content(ui: &mut egui::Ui, text: &str) -> Option<(String, 
                 ContentSegment::Text(t) => {
                     let blocks = parse_text_blocks(t);
                     for (b_idx, block) in blocks.into_iter().enumerate() {
-                        ui.push_id(("block", b_idx), |ui| {
-                            match block {
-                                TextBlock::Heading { level, text } => {
-                                    let (size, color, pad_top, pad_bot) = match level {
-                                        1 => (19.0, Color32::from_rgb(255, 255, 255), 10.0, 6.0),
-                                        2 => (16.5, Color32::from_rgb(147, 197, 253), 8.0, 4.0),
-                                        3 => (14.5, Color32::from_rgb(203, 213, 225), 6.0, 3.0),
-                                        _ => (13.5, Color32::from_rgb(148, 163, 184), 4.0, 2.0),
-                                    };
-                                    ui.add_space(pad_top);
+                        ui.push_id(("block", b_idx), |ui| match block {
+                            TextBlock::Heading { level, text } => {
+                                let (size, color, pad_top, pad_bot) = match level {
+                                    1 => (18.5, TEXT_PRIMARY, 12.0, 5.0),
+                                    2 => (16.5, TEXT_PRIMARY, 10.0, 4.0),
+                                    3 => (14.5, TEXT_BODY, 8.0, 3.0),
+                                    _ => (SIZE_BODY, TEXT_MUTED, 6.0, 2.0),
+                                };
+                                ui.add_space(pad_top);
+                                let job = create_rich_layout(
+                                    &text,
+                                    size,
+                                    color,
+                                    true,
+                                    false,
+                                    base_wrap_width,
+                                );
+                                ui.add(egui::Label::new(job).selectable(true).wrap());
+                                ui.add_space(pad_bot);
+                            }
+                            TextBlock::Blockquote(text) => {
+                                ui.add_space(4.0);
+                                let inner_resp = ui.horizontal(|ui| {
+                                    ui.add_space(12.0);
                                     let job = create_rich_layout(
                                         &text,
-                                        size,
-                                        color,
-                                        true,
+                                        SIZE_BODY,
+                                        TEXT_MUTED,
                                         false,
-                                        base_wrap_width,
+                                        true,
+                                        (base_wrap_width - 16.0).max(100.0),
                                     );
                                     ui.add(egui::Label::new(job).selectable(true).wrap());
-                                    ui.add_space(pad_bot);
-                                }
-                                TextBlock::Table { headers, rows } => {
-                                    ui.add_space(8.0);
-                                    let col_spacing = 16.0;
-                                    let col_widths = compute_column_widths(
-                                        &headers,
-                                        &rows,
-                                        base_wrap_width,
-                                        col_spacing,
-                                    );
+                                });
+                                let rect = inner_resp.response.rect;
+                                ui.painter().rect_filled(
+                                    Rect::from_min_max(
+                                        Pos2::new(rect.left(), rect.top() + 2.0),
+                                        Pos2::new(rect.left() + 2.5, rect.bottom() - 2.0),
+                                    ),
+                                    Rounding::same(1.0),
+                                    ACCENT_BORDER,
+                                );
+                                ui.add_space(6.0);
+                            }
+                            TextBlock::Table { headers, rows } => {
+                                ui.add_space(8.0);
+                                let col_spacing = 16.0;
+                                let col_widths = compute_column_widths(
+                                    &headers,
+                                    &rows,
+                                    base_wrap_width,
+                                    col_spacing,
+                                );
 
-                                    Frame::none()
-                                        .fill(Color32::from_rgb(14, 18, 26))
-                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 54, 76)))
-                                        .rounding(Rounding::same(8.0))
-                                        .inner_margin(Margin::same(10.0))
-                                        .show(ui, |ui| {
-                                            egui::ScrollArea::horizontal()
-                                                .id_salt(format!("table_scroll_{}_{}", idx, b_idx))
-                                                .auto_shrink([false, true])
+                                Frame::none()
+                                    .fill(BG_CODE)
+                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                    .rounding(Rounding::same(9.0))
+                                    .inner_margin(Margin::same(12.0))
+                                    .show(ui, |ui| {
+                                        egui::ScrollArea::horizontal()
+                                            .id_salt(format!("table_scroll_{}_{}", idx, b_idx))
+                                            .auto_shrink([false, true])
+                                            .show(ui, |ui| {
+                                                egui::Grid::new(format!(
+                                                    "table_grid_{}_{}",
+                                                    idx, b_idx
+                                                ))
+                                                .striped(true)
+                                                .spacing([col_spacing, 10.0])
                                                 .show(ui, |ui| {
-                                                    egui::Grid::new(format!(
-                                                        "table_grid_{}_{}",
-                                                        idx, b_idx
-                                                    ))
-                                                    .striped(true)
-                                                    .spacing([col_spacing, 10.0])
-                                                    .show(ui, |ui| {
-                                                        // Header row
-                                                        for (c_idx, h) in headers.iter().enumerate()
+                                                    for (c_idx, h) in headers.iter().enumerate() {
+                                                        let col_w = col_widths
+                                                            .get(c_idx)
+                                                            .copied()
+                                                            .unwrap_or(120.0);
+                                                        ui.allocate_ui_with_layout(
+                                                            Vec2::new(col_w, 0.0),
+                                                            egui::Layout::top_down(
+                                                                egui::Align::LEFT,
+                                                            ),
+                                                            |ui| {
+                                                                ui.set_min_width(col_w);
+                                                                ui.set_max_width(col_w);
+                                                                let job = create_rich_layout(
+                                                                    h,
+                                                                    SIZE_UI,
+                                                                    TEXT_PRIMARY,
+                                                                    true,
+                                                                    false,
+                                                                    col_w,
+                                                                );
+                                                                ui.add(
+                                                                    egui::Label::new(job)
+                                                                        .selectable(true)
+                                                                        .wrap(),
+                                                                );
+                                                            },
+                                                        );
+                                                    }
+                                                    ui.end_row();
+
+                                                    for row in &rows {
+                                                        for (c_idx, cell) in
+                                                            row.iter().enumerate()
                                                         {
                                                             let col_w = col_widths
                                                                 .get(c_idx)
                                                                 .copied()
                                                                 .unwrap_or(120.0);
                                                             ui.allocate_ui_with_layout(
-                                                                egui::Vec2::new(col_w, 0.0),
+                                                                Vec2::new(col_w, 0.0),
                                                                 egui::Layout::top_down(
                                                                     egui::Align::LEFT,
                                                                 ),
@@ -472,12 +542,10 @@ pub fn render_message_content(ui: &mut egui::Ui, text: &str) -> Option<(String, 
                                                                     ui.set_min_width(col_w);
                                                                     ui.set_max_width(col_w);
                                                                     let job = create_rich_layout(
-                                                                        h,
-                                                                        13.5,
-                                                                        Color32::from_rgb(
-                                                                            147, 197, 253,
-                                                                        ),
-                                                                        true,
+                                                                        cell,
+                                                                        SIZE_UI,
+                                                                        TEXT_BODY,
+                                                                        false,
                                                                         false,
                                                                         col_w,
                                                                     );
@@ -490,162 +558,108 @@ pub fn render_message_content(ui: &mut egui::Ui, text: &str) -> Option<(String, 
                                                             );
                                                         }
                                                         ui.end_row();
-
-                                                        // Data rows
-                                                        for row in &rows {
-                                                            for (c_idx, cell) in
-                                                                row.iter().enumerate()
-                                                            {
-                                                                let col_w = col_widths
-                                                                    .get(c_idx)
-                                                                    .copied()
-                                                                    .unwrap_or(120.0);
-                                                                ui.allocate_ui_with_layout(
-                                                                    egui::Vec2::new(col_w, 0.0),
-                                                                    egui::Layout::top_down(
-                                                                        egui::Align::LEFT,
-                                                                    ),
-                                                                    |ui| {
-                                                                        ui.set_min_width(col_w);
-                                                                        ui.set_max_width(col_w);
-                                                                        let job =
-                                                                            create_rich_layout(
-                                                                                cell,
-                                                                                13.0,
-                                                                                Color32::from_rgb(
-                                                                                    220, 230, 245,
-                                                                                ),
-                                                                                false,
-                                                                                false,
-                                                                                col_w,
-                                                                            );
-                                                                        ui.add(
-                                                                            egui::Label::new(job)
-                                                                                .selectable(true)
-                                                                                .wrap(),
-                                                                        );
-                                                                    },
-                                                                );
-                                                            }
-                                                            ui.end_row();
-                                                        }
-                                                    });
+                                                    }
                                                 });
-                                        });
-                                    ui.add_space(8.0);
-                                }
-                                TextBlock::Divider => {
-                                    ui.add_space(6.0);
-                                    let (rect, _response) = ui.allocate_exact_size(
-                                        egui::Vec2::new(base_wrap_width, 1.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    ui.painter().rect_filled(
-                                        rect,
-                                        0.0,
-                                        Color32::from_rgb(45, 55, 75),
-                                    );
-                                    ui.add_space(6.0);
-                                }
-                                TextBlock::ListItem { bullet, text } => {
-                                    let mut job = egui::text::LayoutJob::default();
-                                    job.wrap.max_width = base_wrap_width;
-                                    job.wrap.break_anywhere = false;
+                                            });
+                                    });
+                                ui.add_space(8.0);
+                            }
+                            TextBlock::Divider => {
+                                ui.add_space(8.0);
+                                let (rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(base_wrap_width, 1.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(rect, 0.0, BORDER_SUBTLE);
+                                ui.add_space(8.0);
+                            }
+                            TextBlock::ListItem { bullet, text } => {
+                                let mut job = egui::text::LayoutJob::default();
+                                job.wrap.max_width = base_wrap_width;
+                                job.wrap.break_anywhere = false;
 
-                                    job.append(
-                                        &format!("  {}  ", bullet),
-                                        0.0,
-                                        egui::TextFormat {
-                                            font_id: egui::FontId::new(
-                                                13.5,
-                                                egui::FontFamily::Name("bold".into()),
-                                            ),
-                                            color: Color32::from_rgb(96, 165, 250),
-                                            ..Default::default()
-                                        },
-                                    );
+                                job.append(
+                                    &format!("  {}  ", bullet),
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: egui::FontId::new(
+                                            SIZE_BODY,
+                                            egui::FontFamily::Name("bold".into()),
+                                        ),
+                                        color: ACCENT,
+                                        ..Default::default()
+                                    },
+                                );
 
-                                    append_rich_spans(
-                                        &mut job,
-                                        &text,
-                                        13.5,
-                                        Color32::from_rgb(225, 232, 245),
-                                        false,
-                                        false,
-                                    );
-                                    ui.add(egui::Label::new(job).selectable(true).wrap());
-                                    ui.add_space(3.0);
-                                }
-                                TextBlock::Paragraph(text) => {
-                                    let job = create_rich_layout(
-                                        &text,
-                                        13.5,
-                                        Color32::from_rgb(225, 232, 245),
-                                        false,
-                                        false,
-                                        base_wrap_width,
-                                    );
-                                    ui.add(egui::Label::new(job).selectable(true).wrap());
-                                    ui.add_space(4.0);
-                                }
+                                append_rich_spans(
+                                    &mut job, &text, SIZE_BODY, TEXT_BODY, false, false,
+                                );
+                                ui.add(egui::Label::new(job).selectable(true).wrap());
+                                ui.add_space(4.0);
+                            }
+                            TextBlock::Paragraph(text) => {
+                                let job = create_rich_layout(
+                                    &text,
+                                    SIZE_BODY,
+                                    TEXT_BODY,
+                                    false,
+                                    false,
+                                    base_wrap_width,
+                                );
+                                ui.add(egui::Label::new(job).selectable(true).wrap());
+                                ui.add_space(6.0);
                             }
                         });
                     }
                 }
                 ContentSegment::CodeBlock { language, code } => {
-                    ui.add_space(2.0);
+                    ui.add_space(6.0);
 
-                    // Outer dark container
                     Frame::none()
-                        .fill(Color32::from_rgb(14, 16, 22))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 48, 64)))
-                        .rounding(Rounding::same(6.0))
+                        .fill(BG_CODE)
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .rounding(Rounding::same(9.0))
                         .inner_margin(Margin::same(0.0))
                         .show(ui, |ui| {
-                            // Top bar: language on left, action buttons on right
+                            // Code header bar
                             Frame::none()
-                                .fill(Color32::from_rgb(20, 23, 31))
+                                .fill(BG_CODE_HEADER)
                                 .rounding(Rounding {
-                                    nw: 6.0,
-                                    ne: 6.0,
+                                    nw: 9.0,
+                                    ne: 9.0,
                                     sw: 0.0,
                                     se: 0.0,
                                 })
-                                .inner_margin(Margin::symmetric(10.0, 5.0))
+                                .inner_margin(Margin::symmetric(12.0, 6.0))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.label(
                                             RichText::new(language)
                                                 .monospace()
-                                                .color(Color32::from_rgb(130, 145, 175))
+                                                .color(TEXT_MUTED)
                                                 .size(12.0),
                                         );
 
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                let btn = ui.add(
+                                                let copy_btn = ui.add(
                                                     egui::Button::new(
                                                         RichText::new("Copy")
-                                                            .monospace()
-                                                            .color(Color32::from_rgb(180, 200, 230))
-                                                            .size(11.0),
+                                                            .color(TEXT_MUTED)
+                                                            .size(11.5),
                                                     )
-                                                    .fill(Color32::from_rgb(32, 38, 52))
-                                                    .stroke(Stroke::new(
-                                                        1.0_f32,
-                                                        Color32::from_rgb(50, 60, 80),
-                                                    ))
-                                                    .rounding(Rounding::same(4.0)),
+                                                    .fill(Color32::TRANSPARENT)
+                                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                                    .rounding(Rounding::same(5.0)),
                                                 );
 
-                                                if btn.clicked() {
+                                                if copy_btn.clicked() {
                                                     ui.output_mut(|o| {
                                                         o.copied_text = code.clone();
                                                     });
                                                 }
 
-                                                // If language is executable, add "▶ Run" button!
                                                 let lower_lang = language.to_lowercase();
                                                 let is_python =
                                                     lower_lang == "python" || lower_lang == "py";
@@ -656,23 +670,17 @@ pub fn render_message_content(ui: &mut egui::Ui, text: &str) -> Option<(String, 
                                                     || lower_lang == "cargo";
 
                                                 if is_python || is_shell {
-                                                    ui.add_space(4.0);
+                                                    ui.add_space(6.0);
                                                     let run_btn = ui.add(
                                                         egui::Button::new(
-                                                            RichText::new("▶ Run")
-                                                                .monospace()
-                                                                .color(Color32::from_rgb(
-                                                                    52, 211, 153,
-                                                                ))
+                                                            RichText::new("Run")
+                                                                .color(STATUS_OK)
                                                                 .strong()
-                                                                .size(11.0),
+                                                                .size(11.5),
                                                         )
-                                                        .fill(Color32::from_rgb(20, 36, 28))
-                                                        .stroke(Stroke::new(
-                                                            1.0_f32,
-                                                            Color32::from_rgb(34, 197, 94),
-                                                        ))
-                                                        .rounding(Rounding::same(4.0)),
+                                                        .fill(STATUS_OK_SOFT)
+                                                        .stroke(Stroke::new(1.0_f32, STATUS_OK_BORDER))
+                                                        .rounding(Rounding::same(5.0)),
                                                     );
 
                                                     if run_btn.clicked() {
@@ -690,9 +698,9 @@ pub fn render_message_content(ui: &mut egui::Ui, text: &str) -> Option<(String, 
                                     });
                                 });
 
-                            // Code body with horizontal scrolling for long lines
+                            // Code body
                             Frame::none()
-                                .inner_margin(Margin::same(10.0))
+                                .inner_margin(Margin::symmetric(14.0, 12.0))
                                 .show(ui, |ui| {
                                     egui::ScrollArea::horizontal()
                                         .id_salt(format!("code_scroll_{}_{}", idx, language))
@@ -702,8 +710,8 @@ pub fn render_message_content(ui: &mut egui::Ui, text: &str) -> Option<(String, 
                                                 egui::Label::new(
                                                     RichText::new(code)
                                                         .monospace()
-                                                        .color(Color32::from_rgb(220, 230, 245))
-                                                        .size(13.0),
+                                                        .color(TEXT_BODY)
+                                                        .size(SIZE_MONO),
                                                 )
                                                 .selectable(true),
                                             );
@@ -711,7 +719,7 @@ pub fn render_message_content(ui: &mut egui::Ui, text: &str) -> Option<(String, 
                                 });
                         });
 
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                 }
             }
         });
@@ -727,162 +735,178 @@ pub fn render_welcome_hero(
 ) -> Option<String> {
     let mut selected_action = None;
 
-    ui.vertical_centered(|ui| {
-        ui.add_space(16.0);
+    let max_w = 740.0;
+    let avail_w = ui.available_width();
+    let avail_h = ui.available_height();
+    let side_pad = ((avail_w - max_w) / 2.0).max(16.0);
+    let top_pad = ((avail_h - 360.0) * 0.34).clamp(24.0, 120.0);
 
-        // Logo & Title
-        ui.horizontal(|ui| {
-            ui.add_space((ui.available_width() / 2.0 - 150.0).max(0.0));
-            ui.label(
-                RichText::new("◈")
-                    .size(34.0)
-                    .color(Color32::from_rgb(96, 165, 250)),
-            );
-            ui.add_space(8.0);
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new("SILO")
-                        .size(23.0)
-                        .strong()
-                        .color(Color32::WHITE),
-                );
-                ui.label(
-                    RichText::new("Local Agentic Systems Engineering Workbench")
-                        .size(11.0)
-                        .color(Color32::from_rgb(148, 163, 184)),
-                );
-            });
-        });
+    ui.add_space(top_pad);
 
-        ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        ui.add_space(side_pad);
+        ui.vertical(|ui| {
+            let col_w = max_w.min(avail_w - 32.0).max(300.0);
+            ui.set_max_width(col_w);
 
-        // Status badge
-        Frame::none()
-            .fill(Color32::from_rgb(16, 21, 30))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 60, 85)))
-            .rounding(Rounding::same(20.0))
-            .shadow(egui::epaint::Shadow {
-                offset: egui::vec2(0.0, 1.5),
-                blur: 8.0,
-                spread: 0.0,
-                color: Color32::from_black_alpha(35),
-            })
-            .inner_margin(Margin::symmetric(14.0, 5.0))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
+            // Brand mark + Title
+            ui.horizontal(|ui| {
+                let (mark_rect, _) =
+                    ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::hover());
+                theme::draw_silo_mark(ui.painter(), mark_rect.center(), 13.0, ACCENT);
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
                     ui.label(
-                        RichText::new("●")
-                            .color(Color32::from_rgb(34, 197, 94))
-                            .size(10.0),
+                        RichText::new("Silo")
+                            .size(SIZE_DISPLAY)
+                            .strong()
+                            .color(TEXT_PRIMARY),
                     );
                     let host_label = if server_url.contains(":1234") {
-                        "LM Studio Host Active"
-                    } else if server_url.contains(":8080") {
-                        "llama.cpp Server Active"
+                        "LM Studio"
+                    } else if server_url.contains(":8080") || server_url.contains(":8085") {
+                        "llama.cpp"
+                    } else if server_url.contains(":8086") {
+                        "PolyStrata"
                     } else if server_url.contains(":11434") {
-                        "Ollama Host Active"
+                        "Ollama"
                     } else if server_url.contains(":8000") {
-                        "vLLM Host Active"
+                        "vLLM"
                     } else if server_url.contains("openrouter.ai") {
-                        "OpenRouter Cloud Active"
+                        "OpenRouter"
                     } else {
-                        "Inference Host Active"
+                        "Local host"
                     };
                     ui.label(
-                        RichText::new(format!("{}  |  {}", host_label, active_model))
-                            .monospace()
-                            .color(Color32::from_rgb(200, 220, 255))
-                            .size(11.5),
+                        RichText::new(format!(
+                            "Encrypted local workbench  ·  {}  ·  {}",
+                            host_label, active_model
+                        ))
+                        .size(SIZE_UI)
+                        .color(TEXT_MUTED),
                     );
                 });
             });
 
-        ui.add_space(14.0);
+            ui.add_space(28.0);
 
-        // Action Cards Grid
-        ui.label(
-            RichText::new("QUICK ACTION WORKFLOWS")
-                .monospace()
-                .size(11.0)
-                .color(Color32::from_rgb(100, 116, 139)),
-        );
-        ui.add_space(8.0);
+            // Clickable starter workflows (whole tile interactive, zero nested buttons)
+            let starters = [
+                (
+                    "Deep technical research",
+                    "Multi-step web search, markdown extraction, and citation synthesis.",
+                    "/deep",
+                    "/deep Analyze state-of-the-art zero-copy IPC primitives in modern kernels vs DPDK",
+                ),
+                (
+                    "Python verification sandbox",
+                    "Run local Python scripts to check math, benchmarks, and statistical bounds.",
+                    "/calc",
+                    "/calc verify entropy bounds and NIST SP 800-22 test distribution for 100k samples",
+                ),
+                (
+                    "Host shell diagnostics",
+                    "Execute local build commands, run test suites, and inspect host state.",
+                    "/run",
+                    "/run cargo test --release -- --nocapture",
+                ),
+                (
+                    "Systems security audit",
+                    "Review eBPF probes, hashing pipelines, and boundary conditions.",
+                    "Review",
+                    "Audit eBPF execve probe and streaming BLAKE3 hashing pipeline against suspicious binaries",
+                ),
+            ];
 
-        let cards = [
-            (
-                "Deep Technical Research",
-                "/deep Analyze state-of-the-art zero-copy IPC primitives in modern kernels vs DPDK",
-                "Autonomous multi-step investigation using DuckDuckGo search + web_scout markdown extraction.",
-                Color32::from_rgb(99, 102, 241),
-            ),
-            (
-                "Python Verification Sandbox",
-                "/calc verify entropy bounds and NIST SP 800-22 test distribution for 100k samples",
-                "Execute local Python computation scripts to verify algorithms, math, and benchmarks.",
-                Color32::from_rgb(16, 185, 129),
-            ),
-            (
-                "Host Shell Diagnostic",
-                "/run cargo test --release -- --nocapture",
-                "Execute isolated shell commands, compile binaries, and inspect hardware diagnostics.",
-                Color32::from_rgb(245, 158, 11),
-            ),
-            (
-                "Security Rules Audit",
-                "Audit eBPF execve probe and streaming BLAKE3 hashing pipeline against suspicious binaries",
-                "Architectural analysis with zero corporate fluff and strict systems boundaries.",
-                Color32::from_rgb(239, 68, 68),
-            ),
-        ];
+            let gap = 12.0;
+            let card_w = ((col_w - gap) / 2.0).max(200.0);
+            let card_h = 98.0;
 
-        ui.columns(2, |columns| {
-            for (idx, card) in cards.iter().enumerate() {
-                let col = &mut columns[idx % 2];
-                col.push_id(idx, |ui| {
-                    Frame::none()
-                        .fill(Color32::from_rgb(17, 21, 30))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(32, 40, 58)))
-                        .rounding(Rounding::same(8.0))
-                        .shadow(egui::epaint::Shadow {
-                            offset: egui::vec2(0.0, 2.0),
-                            blur: 10.0,
-                            spread: 0.0,
-                            color: Color32::from_black_alpha(45),
-                        })
-                        .inner_margin(Margin::same(12.0))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.set_min_height(75.0);
+            for row in 0..2 {
+                ui.horizontal(|ui| {
+                    for col in 0..2 {
+                        let idx = row * 2 + col;
+                        let (title, desc, cmd_hint, prompt) = starters[idx];
 
-                            ui.label(RichText::new(card.0).color(card.3).strong().size(13.0));
-                            ui.add_space(3.0);
+                        let (rect, resp) = ui.allocate_exact_size(
+                            Vec2::new(card_w, card_h),
+                            egui::Sense::click(),
+                        );
+                        let hovered = resp.hovered();
+
+                        let fill = if hovered {
+                            BG_SURFACE_HOVER
+                        } else {
+                            BG_SURFACE
+                        };
+                        let stroke = if hovered {
+                            Stroke::new(1.0_f32, BORDER_STRONG)
+                        } else {
+                            Stroke::new(1.0_f32, BORDER_SUBTLE)
+                        };
+
+                        let painter = ui.painter();
+                        painter.rect(rect, Rounding::same(10.0), fill, stroke);
+
+                        // Subtle left accent indicator on hover
+                        if hovered {
+                            let accent_bar = Rect::from_min_max(
+                                Pos2::new(rect.left() + 1.0, rect.top() + 14.0),
+                                Pos2::new(rect.left() + 3.0, rect.bottom() - 14.0),
+                            );
+                            painter.rect_filled(accent_bar, Rounding::same(1.0), ACCENT);
+                        }
+
+                        // Content painted cleanly inside card bounds
+                        let inner = rect.shrink2(Vec2::new(16.0, 14.0));
+                        let mut child_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(inner)
+                                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                        );
+                        child_ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(card.2)
-                                    .color(Color32::from_rgb(148, 163, 184))
-                                    .size(11.0),
+                                RichText::new(title)
+                                    .size(SIZE_BODY)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
                             );
-                            ui.add_space(6.0);
-
-                            let btn = ui.add(
-                                egui::Button::new(
-                                    RichText::new("▶ Launch Workflow")
-                                        .monospace()
-                                        .size(11.0)
-                                        .color(Color32::from_rgb(220, 230, 255)),
-                                )
-                                .fill(Color32::from_rgb(26, 32, 48))
-                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 58, 85)))
-                                .rounding(Rounding::same(5.0)),
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(cmd_hint)
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(if hovered { ACCENT } else { TEXT_FAINT }),
+                                    );
+                                },
                             );
-
-                            if btn.clicked() {
-                                selected_action = Some(card.1.to_string());
-                            }
                         });
-                    ui.add_space(10.0);
+                        child_ui.add_space(4.0);
+                        child_ui.add(
+                            egui::Label::new(
+                                RichText::new(desc).size(SIZE_UI).color(TEXT_MUTED),
+                            )
+                            .wrap()
+                            .selectable(false),
+                        );
+
+                        if resp.clicked() {
+                            selected_action = Some(prompt.to_string());
+                        }
+
+                        if col == 0 {
+                            ui.add_space(gap);
+                        }
+                    }
                 });
+                if row == 0 {
+                    ui.add_space(gap);
+                }
             }
         });
+        ui.add_space(side_pad);
     });
 
     selected_action
