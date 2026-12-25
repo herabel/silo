@@ -1,7 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::timeout;
 
@@ -257,6 +256,7 @@ pub async fn run_skill_script(skill_name: &str, script: &str, args: &[String]) -
     cmd.env("PYTHONUTF8", "1");
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
 
     #[cfg(windows)]
     {
@@ -264,7 +264,7 @@ pub async fn run_skill_script(skill_name: &str, script: &str, args: &[String]) -
         cmd.creation_flags(0x08000000);
     }
 
-    let mut child = match cmd.spawn() {
+    let child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             return (
@@ -277,25 +277,14 @@ pub async fn run_skill_script(skill_name: &str, script: &str, args: &[String]) -
         }
     };
 
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-
     let timeout_duration = Duration::from_secs(180);
-    let result = timeout(timeout_duration, child.wait()).await;
+    let result = timeout(timeout_duration, child.wait_with_output()).await;
 
     match result {
-        Ok(Ok(status)) => {
-            let mut out_buf = Vec::new();
-            let mut err_buf = Vec::new();
-            if let Some(mut out) = stdout {
-                let _ = out.read_to_end(&mut out_buf).await;
-            }
-            if let Some(mut err) = stderr {
-                let _ = err.read_to_end(&mut err_buf).await;
-            }
-
-            let stdout_str = String::from_utf8_lossy(&out_buf).to_string();
-            let stderr_str = String::from_utf8_lossy(&err_buf).to_string();
+        Ok(Ok(output)) => {
+            let status = output.status;
+            let stdout_str = String::from_utf8_lossy(&output.stdout).to_string();
+            let stderr_str = String::from_utf8_lossy(&output.stderr).to_string();
 
             if status.success() {
                 let mut combined = if stderr_str.trim().is_empty() {
@@ -338,15 +327,12 @@ pub async fn run_skill_script(skill_name: &str, script: &str, args: &[String]) -
             }
         }
         Ok(Err(e)) => (false, format!("Failed to wait for script execution: {}", e)),
-        Err(_) => {
-            let _ = child.kill().await;
-            (
-                false,
-                format!(
-                    "Timeout: Script execution exceeded {} seconds",
-                    timeout_duration.as_secs()
-                ),
-            )
-        }
+        Err(_) => (
+            false,
+            format!(
+                "Timeout: Script execution exceeded {} seconds",
+                timeout_duration.as_secs()
+            ),
+        ),
     }
 }

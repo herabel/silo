@@ -113,10 +113,35 @@ pub fn record_ddg_success() {
     DDG_LAST_FAILURE.store(0, Ordering::Relaxed);
     DDG_BACKOFF_SECS.store(30, Ordering::Relaxed);
 }
+use std::sync::LazyLock;
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::timeout;
+
+static SHARED_WEB_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap_or_default()
+});
+
+static SHARED_ACADEMIC_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .user_agent("Silo-ResearchAgent/1.0 (Desktop AI Workbench; https://github.com/herabel/silo)")
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(12))
+        .build()
+        .unwrap_or_default()
+});
+
+static SHARED_LOCAL_PROBE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_millis(350))
+        .build()
+        .unwrap_or_default()
+});
 
 pub fn find_web_scout_bin() -> Option<PathBuf> {
     // 1. Next to current executable
@@ -231,7 +256,8 @@ pub async fn run_python_code(code: &str) -> (bool, String) {
         .arg("-")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     #[cfg(windows)]
     {
@@ -256,20 +282,12 @@ pub async fn run_python_code(code: &str) -> (bool, String) {
         drop(stdin);
     }
 
-    let wait_res = timeout(Duration::from_secs(25), child.wait()).await;
+    let wait_res = timeout(Duration::from_secs(25), child.wait_with_output()).await;
     match wait_res {
-        Ok(Ok(status)) => {
-            let mut stdout_buf = Vec::new();
-            let mut stderr_buf = Vec::new();
-            if let Some(mut out) = child.stdout.take() {
-                let _ = out.read_to_end(&mut stdout_buf).await;
-            }
-            if let Some(mut err) = child.stderr.take() {
-                let _ = err.read_to_end(&mut stderr_buf).await;
-            }
-
-            let stdout = String::from_utf8_lossy(&stdout_buf).trim().to_string();
-            let stderr = String::from_utf8_lossy(&stderr_buf).trim().to_string();
+        Ok(Ok(output)) => {
+            let status = output.status;
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
 
             if status.success() {
                 let out = if !stdout.is_empty() {
@@ -293,13 +311,10 @@ pub async fn run_python_code(code: &str) -> (bool, String) {
             }
         }
         Ok(Err(e)) => (false, format!("[Execution Error]: {}", e)),
-        Err(_) => {
-            let _ = child.kill().await;
-            (
-                false,
-                "[Execution Timeout]: Python script exceeded 25s limit.".to_string(),
-            )
-        }
+        Err(_) => (
+            false,
+            "[Execution Timeout]: Python script exceeded 25s limit.".to_string(),
+        ),
     }
 }
 
@@ -337,27 +352,21 @@ pub async fn run_shell_command(command_str: &str, cwd: Option<&str>) -> (bool, S
         cmd.creation_flags(0x08000000);
     }
 
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
-    let mut child = match cmd.spawn() {
+    let child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return (false, format!("[Shell Spawn Error]: {}", e)),
     };
 
-    let wait_res = timeout(Duration::from_secs(45), child.wait()).await;
+    let wait_res = timeout(Duration::from_secs(45), child.wait_with_output()).await;
     match wait_res {
-        Ok(Ok(status)) => {
-            let mut stdout_buf = Vec::new();
-            let mut stderr_buf = Vec::new();
-            if let Some(mut out) = child.stdout.take() {
-                let _ = out.read_to_end(&mut stdout_buf).await;
-            }
-            if let Some(mut err) = child.stderr.take() {
-                let _ = err.read_to_end(&mut stderr_buf).await;
-            }
-
-            let stdout = String::from_utf8_lossy(&stdout_buf).trim().to_string();
-            let stderr = String::from_utf8_lossy(&stderr_buf).trim().to_string();
+        Ok(Ok(output)) => {
+            let status = output.status;
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
 
             let mut combined = String::new();
             if !stdout.is_empty() {
@@ -383,13 +392,10 @@ pub async fn run_shell_command(command_str: &str, cwd: Option<&str>) -> (bool, S
             (status.success(), combined)
         }
         Ok(Err(e)) => (false, format!("[Shell Error]: {}", e)),
-        Err(_) => {
-            let _ = child.kill().await;
-            (
-                false,
-                "[Shell Timeout]: Command exceeded 45s limit.".to_string(),
-            )
-        }
+        Err(_) => (
+            false,
+            "[Shell Timeout]: Command exceeded 45s limit.".to_string(),
+        ),
     }
 }
 
@@ -418,16 +424,15 @@ pub async fn run_web_scout_fetch(url: &str, query: Option<&str>) -> (bool, Strin
         {
             cmd.creation_flags(0x08000000);
         }
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
 
-        if let Ok(mut child) = cmd.spawn() {
-            if let Ok(Ok(status)) = timeout(Duration::from_secs(15), child.wait()).await {
-                let mut buf = Vec::new();
-                if let Some(mut out) = child.stdout.take() {
-                    let _ = out.read_to_end(&mut buf).await;
-                }
-                let content = String::from_utf8_lossy(&buf).trim().to_string();
-                if status.success() && !content.is_empty() {
+        if let Ok(child) = cmd.spawn() {
+            if let Ok(Ok(output)) = timeout(Duration::from_secs(15), child.wait_with_output()).await
+            {
+                let content = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if output.status.success() && !content.is_empty() {
                     return (true, format_fetch_result(&content, query));
                 }
             }
@@ -436,47 +441,42 @@ pub async fn run_web_scout_fetch(url: &str, query: Option<&str>) -> (bool, Strin
 
     // Native Rust HTTP fetch fallback if web_scout binary is not in PATH or local directory
     let ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
-    let mut last_err = String::new();
-    let client_res = reqwest::Client::builder()
-        .user_agent(ua)
+    let mut last_err;
+    match SHARED_WEB_CLIENT
+        .get(clean_url)
         .timeout(Duration::from_secs(15))
-        .build();
-
-    if let Ok(client) = client_res {
-        match client
-            .get(clean_url)
-            .header(
-                "Accept",
-                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            )
-            .header("Accept-Language", "en-US,en;q=0.9,ru;q=0.8")
-            .header("Upgrade-Insecure-Requests", "1")
-            .send()
-            .await
-        {
-            Ok(resp) => {
-                let status = resp.status();
-                if status.is_success() {
-                    if let Ok(html) = resp.text().await {
-                        let text = strip_html_tags(&html);
-                        let lines: Vec<&str> = text
-                            .lines()
-                            .map(|l| l.trim())
-                            .filter(|l| !l.is_empty())
-                            .collect();
-                        let cleaned_body = lines.join("\n");
-                        if !cleaned_body.trim().is_empty() {
-                            return (true, format_fetch_result(&cleaned_body, query));
-                        }
+        .header("User-Agent", ua)
+        .header(
+            "Accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
+        .header("Accept-Language", "en-US,en;q=0.9,ru;q=0.8")
+        .header("Upgrade-Insecure-Requests", "1")
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status = resp.status();
+            if status.is_success() {
+                if let Ok(html) = resp.text().await {
+                    let text = strip_html_tags(&html);
+                    let lines: Vec<&str> = text
+                        .lines()
+                        .map(|l| l.trim())
+                        .filter(|l| !l.is_empty())
+                        .collect();
+                    let cleaned_body = lines.join("\n");
+                    if !cleaned_body.trim().is_empty() {
+                        return (true, format_fetch_result(&cleaned_body, query));
                     }
-                    last_err = "empty body from HTTP 200".to_string();
-                } else {
-                    last_err = format!("HTTP {}", status);
                 }
+                last_err = "empty body from HTTP 200".to_string();
+            } else {
+                last_err = format!("HTTP {}", status);
             }
-            Err(e) => {
-                last_err = format!("reqwest error: {}", e);
-            }
+        }
+        Err(e) => {
+            last_err = format!("reqwest error: {}", e);
         }
     }
 
@@ -499,19 +499,16 @@ pub async fn run_web_scout_fetch(url: &str, query: Option<&str>) -> (bool, Strin
             clean_url,
         ])
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     #[cfg(windows)]
     {
         curl_cmd.creation_flags(0x08000000);
     }
-    if let Ok(mut child) = curl_cmd.spawn() {
-        if let Ok(Ok(status)) = timeout(Duration::from_secs(18), child.wait()).await {
-            let mut buf = Vec::new();
-            if let Some(mut out) = child.stdout.take() {
-                let _ = out.read_to_end(&mut buf).await;
-            }
-            if status.success() && !buf.is_empty() {
-                let html = String::from_utf8_lossy(&buf);
+    if let Ok(child) = curl_cmd.spawn() {
+        if let Ok(Ok(output)) = timeout(Duration::from_secs(18), child.wait_with_output()).await {
+            if output.status.success() && !output.stdout.is_empty() {
+                let html = String::from_utf8_lossy(&output.stdout);
                 let text = strip_html_tags(&html);
                 let lines: Vec<&str> = text
                     .lines()
@@ -523,7 +520,7 @@ pub async fn run_web_scout_fetch(url: &str, query: Option<&str>) -> (bool, Strin
                     return (true, format_fetch_result(&cleaned_body, query));
                 }
             } else if last_err.is_empty() {
-                last_err = format!("curl exit {}", status);
+                last_err = format!("curl exit {}", output.status);
             }
         }
     }
@@ -656,12 +653,7 @@ fn percent_decode(s: &str) -> String {
 }
 
 async fn native_ddg_html_search(query: &str, limit: usize) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
-        .connect_timeout(Duration::from_millis(800))
-        .timeout(Duration::from_secs(4))
-        .build()
-        .map_err(|e| format!("Client error: {}", e))?;
+    let client = &*SHARED_WEB_CLIENT;
 
     let encoded_q = urlencoding_encode(query);
     let url = format!("https://html.duckduckgo.com/html/?q={}", encoded_q);
@@ -750,12 +742,7 @@ async fn native_ddg_html_search(query: &str, limit: usize) -> Result<String, Str
 }
 
 async fn native_ddg_lite_search(query: &str, limit: usize) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
-        .connect_timeout(Duration::from_millis(800))
-        .timeout(Duration::from_secs(4))
-        .build()
-        .map_err(|e| format!("Client error: {}", e))?;
+    let client = &*SHARED_WEB_CLIENT;
 
     let params = [("q", query)];
     let resp = client
@@ -839,11 +826,7 @@ async fn native_ddg_lite_search(query: &str, limit: usize) -> Result<String, Str
 }
 
 async fn native_ddg_instant_search(query: &str, limit: usize) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
-        .timeout(Duration::from_secs(6))
-        .build()
-        .map_err(|e| format!("Client error: {}", e))?;
+    let client = &*SHARED_WEB_CLIENT;
 
     let encoded_q = urlencoding_encode(query);
     let url = format!("https://api.duckduckgo.com/?q={}&format=json", encoded_q);
@@ -903,11 +886,7 @@ async fn native_ddg_instant_search(query: &str, limit: usize) -> Result<String, 
 }
 
 async fn native_wikipedia_search(query: &str, limit: usize) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
-        .timeout(Duration::from_secs(6))
-        .build()
-        .map_err(|e| format!("Client error: {}", e))?;
+    let client = &*SHARED_WEB_CLIENT;
 
     let encoded_query = urlencoding_encode(query);
     // Language detection: if contains Cyrillic characters, query ru.wikipedia.org
@@ -964,12 +943,7 @@ async fn native_wikipedia_search(query: &str, limit: usize) -> Result<String, St
 }
 
 async fn native_openalex_search(query: &str, limit: usize) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .user_agent("Silo-ResearchAgent/1.0 (Desktop AI Workbench; mailto:artem@silo.local)")
-        .connect_timeout(Duration::from_millis(1500))
-        .timeout(Duration::from_secs(6))
-        .build()
-        .map_err(|e| format!("Client error: {}", e))?;
+    let client = &*SHARED_ACADEMIC_CLIENT;
 
     let clean_q = clean_search_query(query);
     let encoded_q = urlencoding_encode(&clean_q);
@@ -1065,12 +1039,7 @@ async fn native_openalex_search(query: &str, limit: usize) -> Result<String, Str
 }
 
 async fn native_crossref_search(query: &str, limit: usize) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .user_agent("Silo-ResearchAgent/1.0 (Desktop AI Workbench; mailto:artem@silo.local)")
-        .connect_timeout(Duration::from_millis(1500))
-        .timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|e| format!("Client error: {}", e))?;
+    let client = &*SHARED_ACADEMIC_CLIENT;
 
     let clean_q = clean_search_query(query);
     let encoded_q = urlencoding_encode(&clean_q);
@@ -1410,14 +1379,7 @@ pub async fn run_arxiv_search(raw_query: &str, limit: usize) -> (bool, String) {
     }
 
     let max_results = limit.clamp(1, 15);
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .user_agent("Silo-ResearchAgent/1.0 (Desktop AI Workbench; https://github.com/herabel/silo)")
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => return (false, format!("Failed to create HTTP client: {}", e)),
-    };
+    let client = &*SHARED_ACADEMIC_CLIENT;
 
     // 1. Direct pass-through if model provided explicit arXiv operators
     let has_explicit_ops = query.contains(" AND ")
@@ -1636,14 +1598,7 @@ pub async fn run_fetch_arxiv_paper(id_or_url: &str, query: Option<&str>) -> (boo
         return (false, "Invalid or missing arXiv paper ID/URL.".to_string());
     }
 
-    let client = match reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
-        .timeout(Duration::from_secs(18))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => return (false, format!("Failed to create HTTP client: {}", e)),
-    };
+    let client = &*SHARED_WEB_CLIENT;
 
     // 1. Try arXiv native HTML endpoint first, then ar5iv mirror
     let html_candidates = [
@@ -1749,14 +1704,12 @@ pub async fn run_web_search(raw_query: &str, limit: usize) -> (bool, String) {
     } else {
         searx_env.trim().trim_end_matches('/')
     };
-    if let Ok(client) = reqwest::Client::builder()
-        .connect_timeout(Duration::from_millis(350))
-        .timeout(Duration::from_secs(6))
-        .build()
     {
+        let client = &*SHARED_LOCAL_PROBE_CLIENT;
         let url = format!("{}/search", searx_candidate);
         if let Ok(resp) = client
             .get(&url)
+            .timeout(Duration::from_secs(6))
             .query(&[("q", query.as_str()), ("format", "json")])
             .send()
             .await
@@ -1860,16 +1813,16 @@ pub async fn run_web_search(raw_query: &str, limit: usize) -> (bool, String) {
             {
                 cmd.creation_flags(0x08000000);
             }
-            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            cmd.stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
 
-            if let Ok(mut child) = cmd.spawn() {
-                if let Ok(Ok(status)) = timeout(Duration::from_secs(4), child.wait()).await {
-                    let mut buf = Vec::new();
-                    if let Some(mut out) = child.stdout.take() {
-                        let _ = out.read_to_end(&mut buf).await;
-                    }
-                    let content = String::from_utf8_lossy(&buf).trim().to_string();
-                    if status.success() && content.starts_with('[') && content.len() > 2 {
+            if let Ok(child) = cmd.spawn() {
+                if let Ok(Ok(output)) =
+                    timeout(Duration::from_secs(4), child.wait_with_output()).await
+                {
+                    let content = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    if output.status.success() && content.starts_with('[') && content.len() > 2 {
                         return (true, content);
                     }
                 }
@@ -3391,5 +3344,13 @@ fn calculate_hash(data: &[u8]) -> u64 {
         let cwd_str = std::env::current_dir().unwrap().to_string_lossy().to_string();
         assert!(unmasked.contains(&cwd_str), "unmasked={}", unmasked);
         assert!(!unmasked.contains("/home/developer/workspace"));
+    }
+
+    #[tokio::test]
+    async fn test_large_stdout_does_not_pipe_deadlock() {
+        // 200 KB exceeds the 64 KB POSIX pipe buffer; wait_with_output drains concurrently.
+        let (ok, out) = run_python_code("print('A' * 200_000)").await;
+        assert!(ok, "python failed: {}", out);
+        assert!(out.len() >= 200_000, "unexpected output len: {}", out.len());
     }
 }
