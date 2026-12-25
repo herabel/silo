@@ -1,16 +1,44 @@
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 static ACTIVE_SESSION_IMAGE: RwLock<Option<Vec<u8>>> = RwLock::new(None);
 
+tokio::task_local! {
+    static TASK_SESSION_IMAGE: Arc<RwLock<Option<Vec<u8>>>>;
+}
+
+/// Runs `f` with an isolated task-local session image cell (used by subagents so
+/// concurrent image inspections cannot overwrite each other or the parent session).
+pub async fn with_task_session_image<F, R>(initial: Option<Vec<u8>>, f: F) -> R
+where
+    F: std::future::Future<Output = R>,
+{
+    let cell = Arc::new(RwLock::new(initial));
+    TASK_SESSION_IMAGE.scope(cell, f).await
+}
+
 pub fn set_active_session_image(bytes: Option<Vec<u8>>) {
-    if let Ok(mut lock) = ACTIVE_SESSION_IMAGE.write() {
-        *lock = bytes;
+    let handled = TASK_SESSION_IMAGE
+        .try_with(|cell| {
+            if let Ok(mut lock) = cell.write() {
+                *lock = bytes.clone();
+            }
+        })
+        .is_ok();
+    if !handled {
+        if let Ok(mut lock) = ACTIVE_SESSION_IMAGE.write() {
+            *lock = bytes;
+        }
     }
 }
 
 pub fn get_active_session_image() -> Option<Vec<u8>> {
+    if let Ok(val) = TASK_SESSION_IMAGE.try_with(|cell| {
+        cell.read().ok().and_then(|lock| lock.clone())
+    }) {
+        return val;
+    }
     ACTIVE_SESSION_IMAGE.read().ok().and_then(|lock| lock.clone())
 }
 
@@ -131,5 +159,20 @@ mod tests {
 
         // After scope exit (Drop), file must be completely wiped and deleted
         assert!(!path_copy.exists(), "Ephemeral file must be purged after drop");
+    }
+
+    #[tokio::test]
+    async fn test_task_local_session_image_isolation() {
+        let outer = with_task_session_image(Some(vec![1, 2, 3]), async {
+            let inner = with_task_session_image(None, async {
+                set_active_session_image(Some(vec![9, 9]));
+                get_active_session_image()
+            })
+            .await;
+            assert_eq!(inner, Some(vec![9, 9]));
+            get_active_session_image()
+        })
+        .await;
+        assert_eq!(outer, Some(vec![1, 2, 3]));
     }
 }

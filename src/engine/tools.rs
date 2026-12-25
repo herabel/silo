@@ -143,6 +143,40 @@ static SHARED_LOCAL_PROBE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .unwrap_or_default()
 });
 
+const FETCH_CACHE_TTL: Duration = Duration::from_secs(300);
+const FETCH_CACHE_MAX_ENTRIES: usize = 64;
+
+static FETCH_PAGE_CACHE: LazyLock<
+    std::sync::RwLock<std::collections::HashMap<String, (std::time::Instant, String)>>,
+> = LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+
+fn get_cached_fetch_body(url: &str) -> Option<String> {
+    let cache = FETCH_PAGE_CACHE.read().ok()?;
+    let (ts, body) = cache.get(url)?;
+    if ts.elapsed() <= FETCH_CACHE_TTL {
+        Some(body.clone())
+    } else {
+        None
+    }
+}
+
+fn put_cached_fetch_body(url: &str, body: &str) {
+    if let Ok(mut cache) = FETCH_PAGE_CACHE.write() {
+        let now = std::time::Instant::now();
+        cache.retain(|_, (ts, _)| now.duration_since(*ts) <= FETCH_CACHE_TTL);
+        if cache.len() >= FETCH_CACHE_MAX_ENTRIES {
+            if let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest_key);
+            }
+        }
+        cache.insert(url.to_string(), (now, body.to_string()));
+    }
+}
+
 pub fn find_web_scout_bin() -> Option<PathBuf> {
     // 1. Next to current executable
     if let Ok(exe_path) = std::env::current_exe() {
@@ -417,6 +451,11 @@ pub fn format_fetch_result(raw_text: &str, query: Option<&str>) -> String {
 pub async fn run_web_scout_fetch(url: &str, query: Option<&str>) -> (bool, String) {
     let stripped = strip_residual_tags(url);
     let clean_url = stripped.trim().trim_matches('"').trim_matches('\'').trim();
+
+    if let Some(cached_body) = get_cached_fetch_body(clean_url) {
+        return (true, format_fetch_result(&cached_body, query));
+    }
+
     if let Some(bin) = find_web_scout_bin() {
         let mut cmd = Command::new(bin);
         cmd.arg("fetch").arg(clean_url).arg("60000");
@@ -433,6 +472,7 @@ pub async fn run_web_scout_fetch(url: &str, query: Option<&str>) -> (bool, Strin
             {
                 let content = String::from_utf8_lossy(&output.stdout).trim().to_string();
                 if output.status.success() && !content.is_empty() {
+                    put_cached_fetch_body(clean_url, &content);
                     return (true, format_fetch_result(&content, query));
                 }
             }
@@ -467,6 +507,7 @@ pub async fn run_web_scout_fetch(url: &str, query: Option<&str>) -> (bool, Strin
                         .collect();
                     let cleaned_body = lines.join("\n");
                     if !cleaned_body.trim().is_empty() {
+                        put_cached_fetch_body(clean_url, &cleaned_body);
                         return (true, format_fetch_result(&cleaned_body, query));
                     }
                 }
@@ -517,6 +558,7 @@ pub async fn run_web_scout_fetch(url: &str, query: Option<&str>) -> (bool, Strin
                     .collect();
                 let cleaned_body = lines.join("\n");
                 if !cleaned_body.trim().is_empty() {
+                    put_cached_fetch_body(clean_url, &cleaned_body);
                     return (true, format_fetch_result(&cleaned_body, query));
                 }
             } else if last_err.is_empty() {

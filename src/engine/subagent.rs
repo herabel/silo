@@ -1,6 +1,6 @@
 use crate::engine::{
     get_active_scratchpad, run_agent_loop, with_task_research_board, with_task_scratchpad,
-    AgentConfig, AgentEvent, StreamUpdate,
+    with_task_session_image, AgentConfig, AgentEvent, StreamUpdate,
 };
 use crate::session::{ChatMessage, ContextConfig};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -149,7 +149,9 @@ async fn run_subagent_once(
         String::new(),
         with_task_research_board(
             None,
-            with_subagent_context(child_sub_ctx, async move {
+            with_task_session_image(
+                None,
+                with_subagent_context(child_sub_ctx, async move {
                 let runner = Box::pin(run_agent_loop(msgs, child_cfg, sub_tx, cancel));
                 let collector = async {
                     let mut final_text = String::new();
@@ -223,6 +225,7 @@ async fn run_subagent_once(
                 let sp = get_active_scratchpad();
                 (final_text, error_text, steps, sp)
             }),
+            ),
         ),
     )
     .await;
