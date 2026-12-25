@@ -301,3 +301,48 @@ pub fn build_tool_definitions() -> Vec<Value> {
     ]
 }
 
+/// Returns tool definitions filtered according to the active `SecurityLevel`.
+/// In `ReadOnly` mode, mutating and code-execution tools are omitted from the schema
+/// so the model does not waste tokens or steps attempting blocked calls.
+pub fn build_tool_definitions_for_security(level: crate::session::SecurityLevel) -> Vec<Value> {
+    let all = build_tool_definitions();
+    if level != crate::session::SecurityLevel::ReadOnly {
+        return all;
+    }
+    all.into_iter()
+        .filter(|t| {
+            let name = t
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|n| n.as_str())
+                .unwrap_or("");
+            !matches!(
+                name,
+                "write_file" | "edit_file" | "run_command" | "execute_python" | "run_skill"
+            )
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::SecurityLevel;
+
+    #[test]
+    fn test_readonly_filters_mutating_tool_schemas() {
+        let ro_tools = build_tool_definitions_for_security(SecurityLevel::ReadOnly);
+        let names: Vec<&str> = ro_tools
+            .iter()
+            .filter_map(|t| t.get("function")?.get("name")?.as_str())
+            .collect();
+        assert!(names.contains(&"read_file"));
+        assert!(names.contains(&"search_files"));
+        assert!(!names.contains(&"write_file"));
+        assert!(!names.contains(&"edit_file"));
+        assert!(!names.contains(&"run_command"));
+        assert!(!names.contains(&"execute_python"));
+        assert!(!names.contains(&"run_skill"));
+    }
+}
+

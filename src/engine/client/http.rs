@@ -1,17 +1,42 @@
 use super::parser::{clean_and_normalize_tool_arguments, extract_text_tool_calls, strip_tool_tags};
-use super::tool_defs::build_tool_definitions;
+use super::tool_defs::build_tool_definitions_for_security;
 use super::{ModelInfo, StreamUpdate, ToolCallInfo};
 use crate::engine::stream_parser::{ParsedChunk, StreamParser};
-use crate::session::ChatMessage;
+use crate::session::{ChatMessage, SecurityLevel};
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::LazyLock;
+use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
-static HTTP_CLIENT: LazyLock<Client> = LazyLock::new(Client::new);
+static HTTP_CLIENT: LazyLock<Client> = LazyLock::new(|| {
+    Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .build()
+        .unwrap_or_default()
+});
+
+const STREAM_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+const MAX_TRANSIENT_RETRIES: usize = 2;
+
+pub struct CompletionRequest<'a> {
+    pub base_url: &'a str,
+    pub api_key: Option<&'a str>,
+    pub model: &'a str,
+    pub system_prompt: &'a str,
+    pub messages: &'a [ChatMessage],
+    pub enable_tools: bool,
+    pub forced_tool: Option<String>,
+    pub security_level: SecurityLevel,
+    pub context_window_tokens: usize,
+    pub max_output_tokens: usize,
+    pub temperature_override: Option<f32>,
+    pub top_p_override: Option<f32>,
+    pub reasoning_effort_override: Option<&'a str>,
+}
 
 pub async fn fetch_available_models(base_url: &str, api_key: Option<&str>) -> Vec<ModelInfo> {
     let client = Client::builder()
@@ -82,21 +107,26 @@ pub async fn fetch_available_models(base_url: &str, api_key: Option<&str>) -> Ve
 
 
 pub async fn stream_completion(
-    base_url: &str,
-    api_key: Option<&str>,
-    model: &str,
-    system_prompt: &str,
-    messages: &[ChatMessage],
-    enable_tools: bool,
-    forced_tool: Option<String>,
-    context_window_tokens: usize,
-    max_output_tokens: usize,
-    temperature_override: Option<f32>,
-    top_p_override: Option<f32>,
-    reasoning_effort_override: Option<&str>,
+    req_cfg: CompletionRequest<'_>,
     tx: UnboundedSender<StreamUpdate>,
     cancel_token: CancellationToken,
 ) {
+    let CompletionRequest {
+        base_url,
+        api_key,
+        model,
+        system_prompt,
+        messages,
+        enable_tools,
+        forced_tool,
+        security_level,
+        context_window_tokens,
+        max_output_tokens,
+        temperature_override,
+        top_p_override,
+        reasoning_effort_override,
+    } = req_cfg;
+
     let client = &*HTTP_CLIENT;
     let clean_base = base_url.trim().trim_end_matches('/');
     let url = if clean_base.ends_with("/v1") {
@@ -126,9 +156,16 @@ pub async fn stream_completion(
 
     let est_prompt_tokens: usize = payload_messages
         .iter()
-        .map(|m| m.get("content").and_then(|v| v.as_str()).map(|s| s.len() / 4 + 12).unwrap_or(16))
+        .map(|m| {
+            m.get("content")
+                .and_then(|v| v.as_str())
+                .map(|s| s.len() / 4 + 12)
+                .unwrap_or(16)
+        })
         .sum();
-    let available_for_output = context_window_tokens.saturating_sub(est_prompt_tokens).max(512);
+    let available_for_output = context_window_tokens
+        .saturating_sub(est_prompt_tokens)
+        .max(512);
     let effective_max_tokens = max_output_tokens.min(available_for_output).max(256);
 
     let mut body = json!({
@@ -145,24 +182,25 @@ pub async fn stream_completion(
     }
 
     if enable_tools {
+        let base_tools = build_tool_definitions_for_security(security_level);
         let tools = if let Some(tool_name) = &forced_tool {
-            let all = build_tool_definitions();
-            let filtered: Vec<Value> = all
-                .into_iter()
+            let filtered: Vec<Value> = base_tools
+                .iter()
                 .filter(|t| {
                     t.get("function")
                         .and_then(|f| f.get("name"))
                         .and_then(|n| n.as_str())
                         == Some(tool_name.as_str())
                 })
+                .cloned()
                 .collect();
             if filtered.is_empty() {
-                build_tool_definitions()
+                base_tools
             } else {
                 filtered
             }
         } else {
-            build_tool_definitions()
+            base_tools
         };
 
         body["tools"] = Value::Array(tools);
@@ -238,25 +276,103 @@ pub async fn stream_completion(
         )));
     }
 
-    let mut req = client
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .json(&body);
+    let mut resp_opt = None;
+    for attempt in 0..=MAX_TRANSIENT_RETRIES {
+        if cancel_token.is_cancelled() {
+            let _ = tx.send(StreamUpdate::Error(
+                "[Generation cancelled by user]".to_string(),
+            ));
+            return;
+        }
 
-    if let Some(key) = api_key {
-        if !key.trim().is_empty() {
-            req = req.header("Authorization", format!("Bearer {}", key.trim()));
+        let mut req = client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .json(&body);
+
+        if let Some(key) = api_key {
+            if !key.trim().is_empty() {
+                req = req.header("Authorization", format!("Bearer {}", key.trim()));
+            }
+        }
+
+        let send_res = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                let _ = tx.send(StreamUpdate::Log(
+                    "🛑 [API Cancelled] Generation cancelled while waiting for server".to_string(),
+                ));
+                let _ = tx.send(StreamUpdate::Error(
+                    "[Generation cancelled by user]".to_string(),
+                ));
+                return;
+            }
+            r = req.send() => r,
+        };
+
+        match send_res {
+            Ok(r) => {
+                let st = r.status();
+                let transient_http = matches!(st.as_u16(), 429 | 502 | 503 | 504);
+                if transient_http && attempt < MAX_TRANSIENT_RETRIES {
+                    let wait_secs = 1u64 << attempt;
+                    let _ = tx.send(StreamUpdate::Log(format!(
+                        "[API Retry] HTTP {} (attempt {}/{}), retrying in {}s...",
+                        st,
+                        attempt + 1,
+                        MAX_TRANSIENT_RETRIES,
+                        wait_secs
+                    )));
+                    tokio::select! {
+                        biased;
+                        _ = cancel_token.cancelled() => {
+                            let _ = tx.send(StreamUpdate::Error(
+                                "[Generation cancelled by user]".to_string(),
+                            ));
+                            return;
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
+                    }
+                    continue;
+                }
+                resp_opt = Some(r);
+                break;
+            }
+            Err(e) => {
+                if attempt < MAX_TRANSIENT_RETRIES && (e.is_connect() || e.is_timeout()) {
+                    let wait_secs = 1u64 << attempt;
+                    let _ = tx.send(StreamUpdate::Log(format!(
+                        "[API Retry] Transient network error (attempt {}/{}): {}. Retrying in {}s...",
+                        attempt + 1,
+                        MAX_TRANSIENT_RETRIES,
+                        e,
+                        wait_secs
+                    )));
+                    tokio::select! {
+                        biased;
+                        _ = cancel_token.cancelled() => {
+                            let _ = tx.send(StreamUpdate::Error(
+                                "[Generation cancelled by user]".to_string(),
+                            ));
+                            return;
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
+                    }
+                    continue;
+                }
+                let err_msg = format!("Network Error connecting to {}: {}", url, e);
+                let _ = tx.send(StreamUpdate::Log(format!("❌ [API Error] {}", err_msg)));
+                let _ = tx.send(StreamUpdate::Error(err_msg));
+                return;
+            }
         }
     }
 
-    let resp = match req.send().await {
-        Ok(r) => r,
-        Err(e) => {
-            let err_msg = format!("Network Error connecting to {}: {}", url, e);
-            let _ = tx.send(StreamUpdate::Log(format!("❌ [API Error] {}", err_msg)));
-            let _ = tx.send(StreamUpdate::Error(err_msg));
-            return;
-        }
+    let Some(resp) = resp_opt else {
+        let _ = tx.send(StreamUpdate::Error(
+            "Failed to receive HTTP response after retries".to_string(),
+        ));
+        return;
     };
 
     let ttft_ms = start_time.elapsed().as_millis();
@@ -290,18 +406,36 @@ pub async fn stream_completion(
     let mut chunk_count = 0usize;
     let mut first_token_time: Option<u64> = None;
 
-    while let Some(item) = byte_stream.next().await {
-        if cancel_token.is_cancelled() {
-            let _ = tx.send(StreamUpdate::Log(
-                "🛑 [API Cancelled] Generation cancelled by user".to_string(),
-            ));
-            let _ = tx.send(StreamUpdate::Error(
-                "[Generation cancelled by user]".to_string(),
-            ));
-            return;
-        }
+    loop {
+        let next_item = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                let _ = tx.send(StreamUpdate::Log(
+                    "🛑 [API Cancelled] Generation cancelled by user".to_string(),
+                ));
+                let _ = tx.send(StreamUpdate::Error(
+                    "[Generation cancelled by user]".to_string(),
+                ));
+                return;
+            }
+            chunk_res = tokio::time::timeout(STREAM_CHUNK_IDLE_TIMEOUT, byte_stream.next()) => {
+                match chunk_res {
+                    Ok(Some(item)) => item,
+                    Ok(None) => break,
+                    Err(_) => {
+                        let err_msg = format!(
+                            "Stream stalled: no data received for {}s",
+                            STREAM_CHUNK_IDLE_TIMEOUT.as_secs()
+                        );
+                        let _ = tx.send(StreamUpdate::Log(format!("❌ [Stream Timeout] {}", err_msg)));
+                        let _ = tx.send(StreamUpdate::Error(err_msg));
+                        return;
+                    }
+                }
+            }
+        };
 
-        let bytes = match item {
+        let bytes = match next_item {
             Ok(b) => b,
             Err(e) => {
                 let err_msg = format!("Stream read error: {}", e);

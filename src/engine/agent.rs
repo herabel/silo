@@ -1,6 +1,6 @@
 use crate::engine::{
-    execute_tool_with_context, extract_text_tool_calls, is_read_only_tool, stream_completion,
-    StreamUpdate,
+    execute_tool_cancellable, extract_text_tool_calls, is_read_only_tool, stream_completion,
+    CompletionRequest, StreamUpdate,
 };
 use crate::runtime_env::mask_output_data;
 use crate::session::{ChatMessage, ContextConfig, MessageRole, ToolCallRecord, ToolStatus};
@@ -453,6 +453,7 @@ async fn run_agent_loop_inner(
         let msgs_clone = messages.clone();
         let ctx_window = config.context_config.context_window_tokens;
         let max_output = config.context_config.max_output_tokens;
+        let security_level = config.context_config.security_level;
         let temp_override = config.temperature;
         let top_p_override = config.top_p;
         let effort_override = config.reasoning_effort.clone();
@@ -460,18 +461,21 @@ async fn run_agent_loop_inner(
 
         tokio::spawn(async move {
             stream_completion(
-                &base_url_clone,
-                api_key_clone.as_deref(),
-                &model_clone,
-                &sys_prompt_clone,
-                &msgs_clone,
-                enable_tools,
-                forced_tool,
-                ctx_window,
-                max_output,
-                temp_override,
-                top_p_override,
-                effort_override.as_deref(),
+                CompletionRequest {
+                    base_url: &base_url_clone,
+                    api_key: api_key_clone.as_deref(),
+                    model: &model_clone,
+                    system_prompt: &sys_prompt_clone,
+                    messages: &msgs_clone,
+                    enable_tools,
+                    forced_tool,
+                    security_level,
+                    context_window_tokens: ctx_window,
+                    max_output_tokens: max_output,
+                    temperature_override: temp_override,
+                    top_p_override: top_p_override,
+                    reasoning_effort_override: effort_override.as_deref(),
+                },
                 stream_tx,
                 stream_cancel,
             )
@@ -769,6 +773,7 @@ async fn run_agent_loop_inner(
                     let args = tc.arguments.clone();
                     let id = tc.id.clone();
                     let ctx_cfg = config.context_config.clone();
+                    let tool_cancel = cancel_token.clone();
                     async move {
                         let (ok, out) = if is_build_phase && is_network_search_tool(&name) {
                             (
@@ -779,7 +784,7 @@ async fn run_agent_loop_inner(
                                 ),
                             )
                         } else {
-                            execute_tool_with_context(&name, &args, &ctx_cfg).await
+                            execute_tool_cancellable(&name, &args, &ctx_cfg, &tool_cancel).await
                         };
                         (id, name, args, ok, out)
                     }
@@ -844,7 +849,13 @@ async fn run_agent_loop_inner(
                         ),
                     )
                 } else {
-                    execute_tool_with_context(&tc.name, &tc.arguments, &config.context_config).await
+                    execute_tool_cancellable(
+                        &tc.name,
+                        &tc.arguments,
+                        &config.context_config,
+                        &cancel_token,
+                    )
+                    .await
                 };
                 let key = (tc.name.clone(), tc.arguments.trim().to_string());
                 let total = call_counts.entry(key.clone()).or_insert(0);

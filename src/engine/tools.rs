@@ -2474,6 +2474,24 @@ pub async fn execute_tool(name: &str, raw_args: &str) -> (bool, String) {
     execute_tool_with_context(name, raw_args, &crate::session::ContextConfig::default()).await
 }
 
+/// Runs a tool while observing `cancel_token`.
+/// When cancelled, the tool future is immediately dropped (killing any child process
+/// spawned with `kill_on_drop(true)`).
+pub async fn execute_tool_cancellable(
+    name: &str,
+    raw_args: &str,
+    ctx_cfg: &crate::session::ContextConfig,
+    cancel_token: &tokio_util::sync::CancellationToken,
+) -> (bool, String) {
+    tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => {
+            (false, format!("[Cancelled]: Tool '{}' aborted by cancellation.", name))
+        }
+        res = execute_tool_with_context(name, raw_args, ctx_cfg) => res,
+    }
+}
+
 pub async fn execute_tool_with_context(
     name: &str,
     raw_args: &str,
@@ -3352,5 +3370,26 @@ fn calculate_hash(data: &[u8]) -> u64 {
         let (ok, out) = run_python_code("print('A' * 200_000)").await;
         assert!(ok, "python failed: {}", out);
         assert!(out.len() >= 200_000, "unexpected output len: {}", out.len());
+    }
+
+    #[tokio::test]
+    async fn test_execute_tool_cancellable_aborts_immediately() {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let ct = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            ct.cancel();
+        });
+        let start = std::time::Instant::now();
+        let (ok, msg) = execute_tool_cancellable(
+            "execute_python",
+            r#"{"code": "import time; time.sleep(10)"}"#,
+            &crate::session::ContextConfig::default(),
+            &cancel,
+        )
+        .await;
+        assert!(!ok);
+        assert!(msg.contains("Cancelled"));
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 }
