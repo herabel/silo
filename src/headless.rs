@@ -647,6 +647,8 @@ pub async fn run_agent_session(
     });
 
     let mut live_content = String::new();
+    let mut live_thinking = String::new();
+    let mut thinking_open = false;
     while let Some(ev) = rx.recv().await {
         match ev {
             AgentEvent::SynthesisPhaseEntered { .. } => {
@@ -660,14 +662,34 @@ pub async fn run_agent_session(
                 enable_tools,
             } => {
                 live_content.clear();
+                live_thinking.clear();
+                thinking_open = false;
                 println!(
                     "\n--- [Step {}/{}] Generating completion from model (tools: {})... ---",
                     step, max_steps, enable_tools
                 );
             }
             AgentEvent::Stream(su) => match su {
+                StreamUpdate::Thinking(t) => {
+                    if !(live_thinking.is_empty() && t.trim().is_empty()) {
+                        if verbose {
+                            if !thinking_open {
+                                println!("\n[Thinking]:");
+                                thinking_open = true;
+                            }
+                            print!("{}", t);
+                            use std::io::Write;
+                            let _ = std::io::stdout().flush();
+                        }
+                        live_thinking.push_str(&t);
+                    }
+                }
                 StreamUpdate::Token(t) => {
                     if !(live_content.is_empty() && t.trim().is_empty()) {
+                        if thinking_open {
+                            println!("\n--- End Thinking ---\n");
+                            thinking_open = false;
+                        }
                         print!("{}", t);
                         use std::io::Write;
                         let _ = std::io::stdout().flush();
@@ -702,6 +724,10 @@ pub async fn run_agent_session(
                     full_thinking,
                     ..
                 } => {
+                    if thinking_open {
+                        println!("\n--- End Thinking ---");
+                        thinking_open = false;
+                    }
                     if !live_content.is_empty() && full_content.len() > live_content.len() {
                         print!("{}", &full_content[live_content.len()..]);
                         use std::io::Write;
@@ -711,20 +737,19 @@ pub async fn run_agent_session(
                     }
                     if let Some(ref th) = full_thinking {
                         if !th.is_empty() {
-                            if verbose {
+                            if verbose && live_thinking.is_empty() {
                                 println!(
                                     "\n[Thinking ({} chars)]:\n{}\n--- End Thinking ---",
                                     th.len(),
                                     th
                                 );
-                            } else {
+                            } else if !verbose {
                                 println!("\n[Thinking completed: {} chars]", th.len());
                             }
                         }
                     }
                 }
-                StreamUpdate::Thinking(_)
-                | StreamUpdate::ToolDrafting(_)
+                StreamUpdate::ToolDrafting(_)
                 | StreamUpdate::Payload(_)
                 | StreamUpdate::Error(_) => {}
             },
